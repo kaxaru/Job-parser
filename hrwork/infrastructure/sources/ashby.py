@@ -41,6 +41,7 @@ from hrwork.infrastructure.storage import VacancyRecord
 
 from .ats import board_jobs, collect_boards, pretty_company
 from .base import Source, it_only, normalize_each, register_source
+from .text import SNIPPET_MAX
 
 SITE = "https://jobs.ashbyhq.com"
 API = "https://api.ashbyhq.com/posting-api/job-board"
@@ -153,7 +154,7 @@ def _normalize(it: dict[str, Any], *, org: str) -> VacancyRecord:
         source="ashby",
     )
     return VacancyRecord(vacancy=vac, url=str(it.get("jobUrl") or ""),
-                         description_html=desc_html or desc, requirement=desc[:600],
+                         description_html=desc_html or desc, requirement=desc[:SNIPPET_MAX],
                          sig=_sig(it), enriched=bool(desc or desc_html), enriched_at=None)
 
 

@@ -19,7 +19,7 @@ from pathlib import Path
 from hrwork.application.apply import session
 from hrwork.config import ACCOUNT, ACCOUNT_DIR, DATA_DIR, log
 from hrwork.domain.account import MAIN_CODE, accounts_dir
-from hrwork.infrastructure.storage import atomic_write_json, read_json_or
+from hrwork.infrastructure.storage import atomic_write_json, hh_cookies, read_json_or
 
 IDENTITY_FILE_NAME = "account_identity.json"
 IDENTITY_FILE = ACCOUNT_DIR / IDENTITY_FILE_NAME        # {"identity": "<16 hex>", "pinned_at": ISO}
@@ -49,11 +49,11 @@ def record_session(state: SessionState) -> None:
 def identity_from_state(state_file: Path | None = None) -> str | None:
     """Хеш id пользователя HH из сохранённого состояния сессии; None — куки нет.
 
-    Разбор кук — общий `session.hh_cookies` (аудит 22.09.2026, §3.2): раньше фильтр по домену
+    Разбор кук — общий `storage.hh_cookies` (аудит 22.09.2026, §3.2): раньше фильтр по домену
     был скопирован здесь и в `session._cookies_and_xsrf`, и правка одного молча расходилась со
     вторым — а эта функция решает, чьё резюме отправит отклик (RFC-004)."""
     raw = read_json_or(state_file or session.STATE_FILE, {})
-    value = session.hh_cookies(raw).get(USER_ID_COOKIE)
+    value = hh_cookies(raw).get(USER_ID_COOKIE)
     if not value:
         return None
     return hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:16]

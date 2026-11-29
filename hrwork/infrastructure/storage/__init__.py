@@ -3,10 +3,12 @@
 Публичный API реэкспортируется здесь — потребители пишут `from hrwork.infrastructure.storage import load_raw`.
 """
 from .files import (
+    cache_count,
     cache_hit_matches,
     cache_hit_usable,
     cache_valid,
     collected_at,
+    hh_cookies,
     load_desc_cache,
     load_pre_dedup_counts,
     load_raw,
@@ -30,10 +32,12 @@ __all__ = [
     "VacancyRepository",
     "atomic_write_bytes",
     "atomic_write_json",
+    "cache_count",
     "cache_hit_matches",
     "cache_hit_usable",
     "cache_valid",
     "collected_at",
+    "hh_cookies",
     "load_desc_cache",
     "load_marks",
     "load_pre_dedup_counts",

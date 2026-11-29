@@ -18,6 +18,7 @@ import json
 import mimetypes
 import os
 import re
+import time
 from functools import partial
 from html import escape
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -32,6 +33,7 @@ from hrwork.application.apply.forms.form_status import FormSweepStatus
 from hrwork.application.apply.outcome import TransportStatus
 from hrwork.application.apply.runtime.store import store
 from hrwork.config import DATA_DIR, PORTAL_SITES, SERVE_PORT, SOURCES, log
+from hrwork.infrastructure.storage import collected_at, read_json_or
 
 _API = "/api/marks"
 _API_SEARCH = "/api/search"
@@ -41,6 +43,7 @@ _API_STATUSES = "/api/statuses"    # статусы откликов с HH (curr
 _API_APPLIED = "/api/applied"      # журнал откликов (крон+лента) с таймстампами
 _API_CHATS = "/api/chats"          # переписка: что ответил работодатель и ждёт ли он ответа
 _API_ACCOUNTS = "/api/accounts"    # аккаунты hh.ru: код, метка, состояние входа, число откликов (RFC-004)
+_API_HEALTH = "/api/health"        # отчёт последнего сбора: статус, возраст кеша, источники
 _SRC_DIR = DATA_DIR.parent / "src"          # фронт-исходники (страница поиска)
 # Маркер в src/search.html, который `_search_page` заменяет опциями порталов из config.SOURCES.
 _SOURCE_OPTIONS_MARK = "<!-- SOURCE_OPTIONS -->"
@@ -138,13 +141,79 @@ def _source_options() -> str:
     `tuple(config.SOURCES)`). Подпись — домен портала (`config.PORTAL_SITES`); портал без
     записи отдаёт свой код как есть.
 
-    До 23.09.2026 список был ЗАХАРДКОЖЕН четырьмя порталами из двенадцати (аудит dwh_demo
-    2026-08-09, F62): himalayas/web3/arbeitnow/themuse/jobicy фильтровались API, но не UI, то
-    есть пользователь искал по четырём порталам, думая, что по всем."""
+    До 23.09.2026 список был ЗАХАРДКОЖЕН четырьмя порталами из девяти (аудит dwh_demo
+    2026-08-09, F62): himalayas/web3/arbeitnow/jobicy фильтровались API, но не UI, то есть
+    пользователь искал по четырём порталам, думая, что по всем."""
     out = ['<option value="">Все источники</option>']
     out += [f'<option value="{escape(s, quote=True)}">{escape(PORTAL_SITES.get(s, s))}</option>'
             for s in SOURCES]
     return "\n      ".join(out)
+
+
+def _collect_report() -> dict[str, Any]:
+    """Отчёт последнего прогона сбора (`data/collect_run.json`, schema 1) или `{}`.
+
+    Мягкое чтение: файла нет / битый / тип не тот -> `{}`. Отсутствие отчёта — нормальное
+    состояние (первый запуск, `collect --force`, кеш от версии без отчёта), а не ошибка:
+    и `/api/health`, и баннер ленты обязаны работать ровно как до его появления."""
+    data: dict[str, Any] = read_json_or(DATA_DIR / "collect_run.json", {})
+    return data
+
+
+def _cache_age_hours(collected: float | None) -> float | None:
+    """Возраст кеша в часах на момент ЗАПРОСА; метки сбора нет -> None.
+
+    Считается на сервере, а не в браузере: `/api/health` читают curl/мониторинг, где
+    `Date.now()`-цикла ленты нет. Метка — `cache_meta.json::collected_at` (последняя
+    УДАЧНАЯ запись кеша), а не `finished_at` отчёта: прогон мог закончиться отказом
+    записи, и тогда «здоровый» отчёт не должен прятать старый срез."""
+    if collected is None:
+        return None
+    return round((time.time() - collected) / 3600, 1)
+
+
+def _health_payload() -> dict[str, Any]:
+    """Тело `GET /api/health`: только документированные поля отчёта.
+
+    Белый список, а не эхо файла целиком: `collect_run.json` пишется нашим же прогоном,
+    но отдавать наружу произвольный JSON (а туда когда-нибудь положат URL с токеном,
+    путь профиля или тело ответа портала) — тот же класс утечки, что закрыли
+    `_ALLOWED_STATIC` (аудит 08.08.2026). Значения источников тоже пересобираются по полям."""
+    report = _collect_report()
+    sources: dict[str, Any] = {}
+    raw_sources = report.get("sources")
+    if isinstance(raw_sources, dict):
+        for name, rec in raw_sources.items():
+            if not isinstance(name, str) or not isinstance(rec, dict):
+                continue
+            sources[name] = {
+                "status": rec.get("status"),
+                "fresh": rec.get("fresh"),
+                "prior": rec.get("prior"),
+                "carried": rec.get("carried"),
+                "total": rec.get("total"),
+                "enriched": rec.get("enriched"),
+                "duration_s": rec.get("duration_s"),
+                "error": rec.get("error"),
+            }
+    raw_degraded = report.get("degraded")
+    degraded = ([s for s in raw_degraded if isinstance(s, str)]
+                if isinstance(raw_degraded, list) else [])
+    last_error = next((rec["error"] for rec in reversed(list(sources.values()))
+                       if isinstance(rec.get("error"), str) and rec["error"]), None)
+    status = report.get("status")
+    collected = collected_at()
+    return {
+        "status": status if isinstance(status, str) else "unknown",
+        "finished_at": report.get("finished_at"),
+        "collected_at": collected,
+        "cache_age_hours": _cache_age_hours(collected),
+        "total": report.get("total"),
+        "saved": report.get("saved"),
+        "degraded": degraded,
+        "sources": sources,
+        "last_error": last_error,
+    }
 
 
 class _Handler(SimpleHTTPRequestHandler):
@@ -250,6 +319,15 @@ class _Handler(SimpleHTTPRequestHandler):
         отклики» и метка профиля на карточке (RFC-004)."""
         return _json(200, crm.applied())
 
+    def _health_get(self) -> Resp:
+        """`GET /api/health` — состояние последнего сбора БЕЗ разбора лога.
+
+        HTTP всегда 200: сбой сбора — это значение (`status`: `degraded`/`failed`, плюс
+        `sources` с причинами), а не ошибка транспорта. Иначе мониторинг, считающий код
+        ответа, путал бы «отчёт не сформирован» с «сервер не отвечает». Недоступность
+        самого сервера клиент увидит отказом соединения."""
+        return _json(200, _health_payload())
+
     def _marks_post(self) -> Resp:
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -283,6 +361,8 @@ class _Handler(SimpleHTTPRequestHandler):
             body = json.loads(self.rfile.read(n) if n else b"{}")
         except json.JSONDecodeError:
             return _json(400, {"error": "bad json"})
+        if not isinstance(body, dict):
+            return _json(400, {"error": "expected object"})
         vid = str(body.get("id") or "").strip()
         if not vid:
             return _json(400, {"error": "no id"})
@@ -415,6 +495,7 @@ _GET_ROUTES = {
     _API_APPLIED:   _Handler._applied_get,
     _API_CHATS:     _Handler._chats_get,
     _API_ACCOUNTS:  _Handler._accounts_get,
+    _API_HEALTH:    _Handler._health_get,
     _API_SEARCH:    _Handler._search,
     "/search":      _Handler._search_page,
     "/search.html": _Handler._search_page,

@@ -1,7 +1,7 @@
 """Контракт сетевого примитива `net/http.py`: что считается успехом и что уходит в argv.
 
 Оба бэкенда обязаны отвечать ОДИНАКОВО (не-200 / пустое тело / сбой -> None, редиректы
-следуются): адаптеры девяти порталов строят на этом свои ретраи, и разъезд означает, что
+следуются): адаптеры порталов строят на этом свои ретраи, и разъезд означает, что
 на боевом (curl) пути троттлинг неотличим от «данные кончились».
 
 Сеть здесь не трогается: curl подменён на фейк, httpx-клиент — на заглушку.
@@ -47,10 +47,12 @@ class _FakeCurl:
 
 
 def _fetch(monkeypatch: pytest.MonkeyPatch, curl: _FakeCurl,
-           url: str = URL, proxy: str | None = None) -> bytes | None:
+           url: str = URL, proxy: str | None = None,
+           doh_url: str | None = None, cookie: str | None = None) -> bytes | None:
     monkeypatch.setattr(H, "_BACKEND", "curl")      # боевой дефолт, не зависим от .env прогона
     monkeypatch.setattr(asyncio, "create_subprocess_exec", curl)
-    return asyncio.run(H.fetch_bytes(url, headers={"User-Agent": "UA"}, proxy=proxy))
+    return asyncio.run(H.fetch_bytes(url, headers={"User-Agent": "UA"}, proxy=proxy,
+                                     doh_url=doh_url, cookie=cookie))
 
 
 # ── Код ответа: паритет с httpx (аудит 08.08.2026, п.10) ────────────────────────────────
@@ -146,6 +148,57 @@ def test_direct_request_sends_nothing_to_stdin(monkeypatch):
     assert curl.stdin_payload is None
 
 
+# ── DoH: обход сломанного системного резолвера (29.11.2026) ─────────────────────────────
+DOH = "https://1.1.1.1/dns-query"
+
+
+def test_doh_url_is_passed_to_curl_when_asked(monkeypatch):
+    """getmatch.ru перестал резолвиться системным DNS, а через DoH API отдаёт 200.
+    Без этой опции curl снова падает на `Could not resolve host`."""
+    curl = _FakeCurl()
+    assert _fetch(monkeypatch, curl, doh_url=DOH) == BODY
+    assert curl.args[curl.args.index("--doh-url") + 1] == DOH
+
+
+def test_no_doh_url_means_no_doh_flag(monkeypatch):
+    curl = _FakeCurl()
+    _fetch(monkeypatch, curl)
+    assert "--doh-url" not in curl.args
+
+
+def test_doh_request_uses_curl_even_when_httpx_backend_is_selected(monkeypatch):
+    """У httpx нет ручки DoH: запрос с ним обязан уйти в curl, иначе getmatch снова
+    останется без данных при HTTP_BACKEND=httpx."""
+    monkeypatch.setattr(H, "_BACKEND", "httpx")
+    curl = _FakeCurl()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", curl)
+    assert asyncio.run(H.fetch_bytes(URL, doh_url=DOH)) == BODY
+    assert curl.args[curl.args.index("--doh-url") + 1] == DOH
+
+
+# ── Cookie сессии: секрет не должен попасть в argv (29.11.2026) ─────────────────────────
+COOKIE = "sid=secret-value; _hi=12345"
+
+
+def test_cookie_is_passed_via_stdin_not_argv(monkeypatch):
+    """HH-карточка без кук отдаёт DDoS-Guard, поэтому куки нужны. Но argv читает любой
+    процесс пользователя, как и пароль прокси: Cookie уходит в конфиг curl на stdin."""
+    curl = _FakeCurl()
+    assert _fetch(monkeypatch, curl, cookie=COOKIE) == BODY
+    assert all(COOKIE not in arg for arg in curl.args)
+    assert curl.stdin_payload is not None
+    assert COOKIE in curl.stdin_payload.decode()
+
+
+def test_proxy_and_cookie_share_one_stdin_config(monkeypatch):
+    """Один `--config -` на запрос: две секции в одном stdin, без второго процесса."""
+    curl = _FakeCurl()
+    assert _fetch(monkeypatch, curl, proxy=PROXY, cookie=COOKIE) == BODY
+    assert curl.args.count("--config") == 1
+    assert b"proxy = " in (curl.stdin_payload or b"")
+    assert COOKIE.encode() in (curl.stdin_payload or b"")
+
+
 @pytest.mark.parametrize("raw,expected", [
     ('socks5://u:pa"ss@h:1', b'proxy = "socks5://u:pa\\"ss@h:1"\n'),
     ("socks5://u:pa\\ss@h:1", b'proxy = "socks5://u:pa\\\\ss@h:1"\n'),
@@ -157,9 +210,9 @@ def test_proxy_config_escapes_curl_syntax(raw, expected):
 
 
 # ── Ретрай-цикл: единственная реализация на весь сбор (аудит 22.09.2026, §3.1) ──────────
-# До правки цикл был скопирован девять раз по адаптерам, и политику, поправленную в одном,
-# остальные восемь продолжали работать по старой. Здесь закреплён САМ цикл: сколько попыток,
-# какие паузы, что считается сбоем и что — успехом.
+# До правки цикл был скопирован по адаптерам, и политику, поправленную в одном, остальные
+# продолжали работать по старой. Здесь закреплён САМ цикл: сколько попыток, какие паузы,
+# что считается сбоем и что — успехом.
 
 POLICY = H.RetryPolicy(attempts=3, backoff_start=2.0, backoff_max=8.0)
 DOC = b'{"items": [1, 2, 3]}'
@@ -180,6 +233,21 @@ def _retry_env(monkeypatch: pytest.MonkeyPatch, bodies: list[bytes | None]) -> t
     monkeypatch.setattr(H, "fetch_bytes", fake_fetch)
     monkeypatch.setattr(H.asyncio, "sleep", fake_sleep)
     return calls, sleeps
+
+
+def test_doh_url_reaches_the_transport_through_json_retry(monkeypatch):
+    """Реторты не должны терять doh_url: иначе getmatch-путь под ретраем снова пойдёт
+    через сломанный системный DNS."""
+    seen: list[dict[str, Any]] = []
+
+    async def fake_fetch(_url: str, **kw: Any) -> bytes | None:
+        seen.append(kw)
+        return DOC
+
+    monkeypatch.setattr(H, "fetch_bytes", fake_fetch)
+    assert asyncio.run(H.fetch_json_retry(URL, policy=POLICY, doh_url=DOH)) == {
+        "items": [1, 2, 3]}
+    assert seen[0]["doh_url"] == DOH
 
 
 def test_failed_attempt_is_retried_and_data_of_a_later_attempt_is_taken(monkeypatch):

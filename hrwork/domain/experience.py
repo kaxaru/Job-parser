@@ -2,10 +2,11 @@
 (раньше — hirify._GRADE_TO_EXP/_GRADE_ORDER) и подписи (config.EXP_LABELS).
 
 Словарь грейдов живёт ЗДЕСЬ, а не в адаптерах. Проверено на себе 07.08.2026: адаптеры
-himalayas/jobicy/themuse завели по своей таблице маппинга, и один и тот же «senior» рисковал
+himalayas/jobicy завели по своей таблице маппинга, и один и тот же «senior» рисковал
 попасть в разные корзины на разных порталах — а по нему идут и отбор под отклик, и срезы
 аналитики. Адаптер обязан лишь ИЗВЛЕЧЬ ярлыки грейда из своей схемы; что они означают —
 знает домен."""
+import re
 from collections.abc import Iterable
 from enum import Enum
 from typing import Any
@@ -68,8 +69,20 @@ class Experience(Enum):
 
     @classmethod
     def from_hirify_grades(cls, grades: list[dict[str, Any]] | None) -> "Experience | None":
-        """Самый МЛАДШИЙ грейд вакансии hirify -> уровень опыта (None, если грейдов нет)."""
+        """Самый младший грейд вакансии hirify -> уровень опыта (None, если грейдов нет)."""
         return cls.from_grades(g.get("name") for g in (grades or []))
+
+    @classmethod
+    def from_title(cls, name: str) -> "Experience | None":
+        """Грейд по ТАЙТЛУ вакансии — с границами слов, а не по вхождению подстроки.
+
+        `from_grades` сравнивает подстроки, и для ярлыков порталов это верно
+        (`Midweight`, `Mid-level`). На полном тайтле та же логика даёт ложные срабатывания:
+        `middleware` -> middle, `internal`/`international` -> intern. Здесь словарь тот же
+        (`_GRADE_TO_EXP`), но совпадение ограничено границами слова; `internship` добавлен
+        отдельной формой, потому что `intern` внутри него границей не заканчивается.
+        """
+        return cls.from_grades(_TITLE_GRADE_RE.findall(name or ""))
 
     @classmethod
     def from_getmatch(cls, seniority: str | None,
@@ -102,8 +115,8 @@ class Experience(Enum):
 #
 # Диалекты сведены в одну таблицу СОЗНАТЕЛЬНО. hirify/getmatch говорят
 # trainee/junior/middle/senior/lead, himalayas — Entry-level/Mid-level/Senior/Manager/
-# Director/Executive, jobicy — Entry-Level/Junior/Midweight/Senior/Director, themuse —
-# internship/entry/mid/senior/management. Пока каждый адаптер держал свою таблицу
+# Director/Executive, jobicy — Entry-Level/Junior/Midweight/Senior/Director. Пока каждый
+# адаптер держал свою таблицу
 # (07.08.2026), один и тот же «senior» мог попасть в разные корзины, а по грейду идут
 # и отбор под отклик, и срезы аналитики.
 #
@@ -121,7 +134,7 @@ class Experience(Enum):
 # ключ, который встречается и в тайтлах (`grade.py::_TITLE_RX`), прогони этот тест.
 _GRADE_TO_EXP: list[tuple[str, Experience]] = [
     ("trainee",     Experience.NONE),
-    ("intern",      Experience.NONE),       # internship (themuse), intern (jobicy)
+    ("intern",      Experience.NONE),       # intern (jobicy)
     ("entry",       Experience.NONE),       # entry-level — ДО «lead», см. выше
     ("junior",      Experience.BETWEEN_1_3),
     ("middle",      Experience.BETWEEN_1_3),
@@ -133,7 +146,16 @@ _GRADE_TO_EXP: list[tuple[str, Experience]] = [
     ("principal",   Experience.MORE_6),        # talanto
     ("head",        Experience.MORE_6),        # talanto
     ("manager",     Experience.MORE_6),        # himalayas
-    ("management",  Experience.MORE_6),        # themuse
+    ("management",  Experience.MORE_6),        # общий ярлык
     ("director",    Experience.MORE_6),
     ("executive",   Experience.MORE_6),
 ]
+
+# Тайтл -> ярлыки грейдов по ГРАНИЦАМ СЛОВ. Строится из `_GRADE_TO_EXP`, чтобы словарь
+# оставался один. `internship` — отдельная форма: `intern` внутри неё не заканчивается
+# границей слова, а тип занятости `Internship` (devitjobs) должен давать «без опыта».
+_TITLE_GRADE_RE = re.compile(
+    r"(?<![a-z])(?:" + "|".join(re.escape(label) for label, _ in _GRADE_TO_EXP)
+    + r"|internship)(?![a-z])",
+    re.I,
+)

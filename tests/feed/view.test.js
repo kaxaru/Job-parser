@@ -62,7 +62,7 @@ describe('statusBadge — превью чата в подсказке бейдж
    в него прочитать нельзя — на время теста подменяем геттер на свой узел. */
 describe('setStale — баннер возраста среза', () => {
   const withBanner = fn => {
-    const el = { hidden: false, textContent: '' };
+    const el = { hidden: false, textContent: '', style: {} };
     const prev = document.getElementById;
     document.getElementById = id => (id === 'stale-banner' ? el : prev(id));
     try { fn(el); } finally { document.getElementById = prev; }
@@ -108,6 +108,53 @@ describe('setStale — баннер возраста среза', () => {
       setStale({ hours: 79, at });
       assert.match(el.textContent, /cron_collect\.log/);
       assert.match(el.textContent, /hh\.py collect/);
+    });
+  });
+
+  /* Отчёта сбора нет (или он здоров) -> ровно прежний вид: одна строка про возраст.
+     Это контракт совместимости: file://-сборка и кеш от версии без отчёта. */
+  it('без источников текст прежний — одна строка про возраст', () => {
+    withBanner(el => {
+      setStale({ hours: 79, at, sources: [] });
+      assert.equal(el.textContent.split('\n').length, 1);
+      assert.doesNotMatch(el.textContent, /Сбор отработал неполно/);
+    });
+  });
+
+  /* Деградация источника при СВЕЖЕМ кеше: возраста нет, но баннер обязан зажечься —
+     иначе второй вид молчаливого отказа снова виден только в cron_collect.log. */
+  it('деградировавший источник назван вместе со свежими, переносом и ошибкой', () => {
+    withBanner(el => {
+      setStale({ hours: null, at: null, status: 'degraded', sources: [
+        { name: 'hh', status: 'degraded', fresh: 20976, carried: 0, error: 'Timeout 30s' },
+      ] });
+      assert.equal(el.hidden, false);
+      assert.deepEqual(el.textContent.split('\n'), [
+        '⚠ Сбор отработал неполно (degraded): проблемы у источников hh.',
+        'hh: degraded — свежих 20976, перенесено 0, ошибка: Timeout 30s',
+        'Подробности — /api/health и logs/cron_collect.log.',
+      ]);
+    });
+  });
+
+  it('старый срез и потерянный источник показываются вместе', () => {
+    withBanner(el => {
+      setStale({ hours: 79, at, status: 'degraded', sources: [
+        { name: 'himalayas', status: 'failed', fresh: null, carried: 1913, error: '' },
+      ] });
+      const lines = el.textContent.split('\n');
+      assert.match(lines[0], /^⚠ Данные устарели/);
+      assert.equal(lines[1], 'himalayas: failed — свежих ?, перенесено 1913');
+      assert.match(lines[2], /\/api\/health/);
+    });
+  });
+
+  it('пустой fresh/carried не печатается как «undefined»', () => {
+    withBanner(el => {
+      setStale({ hours: null, at: null, status: 'failed', sources: [
+        { name: 'web3', status: 'failed' },
+      ] });
+      assert.equal(el.textContent.split('\n')[1], 'web3: failed — свежих ?, перенесено ?');
     });
   });
 });

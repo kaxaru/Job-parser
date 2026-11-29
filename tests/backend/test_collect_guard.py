@@ -1,19 +1,22 @@
-"""Санити-гейт сбора: деградированный срез источника не затирает полный кеш.
+"""Санити-гейт сбора: МЯГКИЙ — просевший источник переносится, а не морозит весь кеш.
 
-Два договора гейта, которые проверяются здесь:
+Договоры гейта, которые проверяются здесь:
 
 1. Гейт судит только ВКЛЮЧЁННЫЕ источники (`config.SOURCES`). Портал, выключенный нами,
-   не считается просевшим — иначе его выключение заперло бы запись кеша навсегда. Портал,
-   который включён, а данных не дал (протух токен), просевшим считается.
-2. Гейт сравнивает pre-dedup объём с pre-dedup объёмом. База хранится в `cache_meta.json`
-   под ключом `pre_dedup_by_source`; кеша со старой meta (ключа нет) хватает на мягкий
-   фолбэк — блокировки он не даёт, а правильную базу записывает по итогам прогона.
+   не считается просевшим и не переносится — его записи уходят из кеша. Портал, который
+   включён, а данных не дал (протух токен, упал адаптер), считается просевшим.
+2. Гейт сравнивает pre-dedup объём с pre-dedup объёмом. База — fresh-объёмы прошлого
+   прогона из `collect_run.json`, иначе `cache_meta.json::pre_dedup_by_source`, иначе
+   мягкий фолбэк на post-dedup кеш (блокировки он не даёт).
+3. Мягкий гейт (29.11.2026): просевшему источнику возвращаются ЕГО прошлые записи из одного
+   `repo.load()`, здоровые источники сохраняются свежими. Раньше просадка одного портала
+   отменяла запись кеша целиком и замораживала данные всех остальных.
+4. Каждый исход прогона (ok/degraded/failed/skipped) пишется в `collect_run.json`:
+   в эксплуатации поломка видна по отчёту, а не только по строке ERROR в логе.
 
 Пороги спецификации (`COLLECT_MIN_RATIO` 0.5, `COLLECT_SANITY_MIN` 500) прибиты фикстурой
-на ВЕСЬ модуль: иначе `.env` разработчика менял бы ожидаемые значения. До 09.08.2026 это
-распространялось только на оркестрационные случаи, а юнит-половина строила вход из тех же
-env-настраиваемых констант, с которыми сравнивает реализация — граничный тест был зелёным
-при любом пороге, а `COLLECT_SANITY_MIN=1` превращал «малый источник» в проверку 0 против 0.
+на ВЕСЬ модуль: иначе `.env` разработчика менял бы ожидаемые значения. Фикстура ставит их
+и держателю юнит-тестов (`hh`), и самому оркестратору (`application/collect.py`).
 """
 import asyncio
 import json
@@ -24,9 +27,12 @@ from typing import Any
 import pytest
 
 import hh
+from hrwork.application import collect as collect_mod
 from hrwork.domain.models import Vacancy
 from hrwork.domain.schedule import Schedule
-from hrwork.infrastructure.storage import VacancyRecord, atomic_write_json, files
+from hrwork.infrastructure import storage
+from hrwork.infrastructure.sources.base import ListIncomplete
+from hrwork.infrastructure.storage import VacancyRecord, atomic_write_json, files, run_status
 
 # Ключ meta — контракт с файлом на диске, поэтому в тестах он ЛИТЕРАЛ, а не
 # files.PRE_DEDUP_META_KEY: переименование ключа ломает совместимость с уже лежащим
@@ -36,11 +42,14 @@ META_KEY = "pre_dedup_by_source"
 
 @pytest.fixture(autouse=True)
 def spec_thresholds(monkeypatch):
-    """Пороги СПЕЦИФИКАЦИИ у держателя, через которого идёт вызов (`hh`), — не значения
-    `.env` запускающего. Числа записаны литералом: сравнивать вход с той же константой,
-    с которой сравнивает реализация, значит не проверять порог вообще."""
+    """Пороги СПЕЦИФИКАЦИИ у ОБОИХ держателей: юнит-тесты зовут `hh._degraded_source`,
+    оркестрация — `application/collect.py::run_collect`. Числа записаны литералом:
+    сравнивать вход с той же константой, с которой сравнивает реализация, значит не
+    проверять порог вообще."""
     monkeypatch.setattr(hh, "COLLECT_MIN_RATIO", 0.5)
     monkeypatch.setattr(hh, "COLLECT_SANITY_MIN", 500)
+    monkeypatch.setattr(collect_mod, "COLLECT_MIN_RATIO", 0.5)
+    monkeypatch.setattr(collect_mod, "COLLECT_SANITY_MIN", 500)
 
 
 # ─── _degraded_source: чистая функция гейта ───────────────────────────────────
@@ -99,7 +108,7 @@ def test_enabled_source_with_empty_result_is_a_collapse():
     assert hh._degraded_source(now, prior, ["hh", "web3"]) == "web3"
 
 
-# ─── Оркестрация collect(): стаб-источники, стаб-репозиторий, meta в tmp_path ──
+# ─── Оркестрация run_collect(): стаб-источники, стаб-репозиторий, файлы в tmp_path ──
 
 class _StubSource:
     """Портал без сети: отдаёт заранее заданный список и считает вызовы."""
@@ -111,6 +120,18 @@ class _StubSource:
     async def collect(self) -> list[VacancyRecord]:
         self.calls += 1
         return list(self._records)
+
+
+class _FailingSource:
+    """Портал, который падает: исход прогона обязан быть `failed`, а не пустой срез."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+        self.calls = 0
+
+    async def collect(self) -> list[VacancyRecord]:
+        self.calls += 1
+        raise self._error
 
 
 class _StubRepo:
@@ -177,40 +198,80 @@ def _meta(path: Path) -> dict[str, Any]:
     return data
 
 
+def _report_json(path: Path) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return data
+
+
 def _setup(tmp_path, monkeypatch, *, sources: list[str],
            cache: list[VacancyRecord], today: dict[str, list[VacancyRecord]],
-           meta: dict[str, Any], cache_fresh: bool = False) -> tuple[_StubRepo, Path]:
+           meta: dict[str, Any], cache_fresh: bool = False,
+           failing: dict[str, Exception] | None = None) -> tuple[_StubRepo, Path, Path]:
     meta_path = tmp_path / "cache_meta.json"
+    run_path = tmp_path / "collect_run.json"
     atomic_write_json(meta_path, meta, indent=2)
     repo = _StubRepo(cache)
-    stubs = {name: _StubSource(today.get(name, [])) for name in sources}
+    stubs: dict[str, Any] = {name: _StubSource(today.get(name, [])) for name in sources}
+    for name, error in (failing or {}).items():
+        stubs[name] = _FailingSource(error)
     # META_FILE подменяется у ВЛАДЕЛЬЦА схемы (storage/files.py): и запись, и чтение базы
-    # гейта идут теперь только оттуда, оркестратор meta не трогает.
+    # гейта идут оттуда, оркестратор meta не трогает. Отчёт прогона — у своего владельца.
     monkeypatch.setattr(files, "META_FILE", meta_path)
-    monkeypatch.setattr(hh, "SOURCES", list(sources))      # пороги — в фикстуре spec_thresholds
+    monkeypatch.setattr(run_status, "COLLECT_RUN_FILE", run_path)
+    # Патчи — в оркестраторе: `hh.collect` — тонкая обёртка над ним.
+    monkeypatch.setattr(collect_mod, "SOURCES", list(sources))
+    monkeypatch.setattr(collect_mod, "JsonVacancyRepository", lambda *a, **k: repo)
+    monkeypatch.setattr(collect_mod, "load_proxies", lambda *a, **k: _NoProxies())
+    monkeypatch.setattr(collect_mod, "get_source", lambda name, proxies=(): stubs.get(name))
+    # `hh.enrich` живёт в hh.py и берёт репозиторий/прокси из СВОЕГО модуля.
     monkeypatch.setattr(hh, "JsonVacancyRepository", lambda *a, **k: repo)
     monkeypatch.setattr(hh, "load_proxies", lambda *a, **k: _NoProxies())
-    monkeypatch.setattr(hh, "get_source", lambda name, proxies=(): stubs.get(name))
-    monkeypatch.setattr(hh.storage, "cache_valid", lambda force=False: cache_fresh and not force)
-    return repo, meta_path
+    monkeypatch.setattr(storage, "cache_valid", lambda force=False: cache_fresh and not force)
+    return repo, meta_path, run_path
 
 
-def test_collect_blocks_write_when_source_halves_against_pre_dedup_base(tmp_path, monkeypatch):
+def test_collapsed_source_is_carried_while_healthy_source_saves(tmp_path, monkeypatch):
+    # ГЛАВНОЕ изменение: web3 отдал [] (токен протух), hh собрал привычное -> кеш пишется
+    # свежим hh + прошлыми записями web3. Раньше просадка web3 отменяла запись ЦЕЛИКОМ.
+    repo, meta_path, run_path = _setup(
+        tmp_path, monkeypatch,
+        sources=["hh", "web3"],
+        cache=_batch("hh", 900) + _batch("web3", 957),
+        today={"hh": _batch("hh", 1000, start=10_000), "web3": []},
+        meta={"count": 1857, META_KEY: {"hh": 1000, "web3": 957}})
+
+    report = asyncio.run(collect_mod.run_collect(force=False))
+
+    assert report.status == "degraded"
+    assert report.saved is True
+    assert report.degraded == ("web3",)
+    assert len(report.records) == 1957              # 1000 свежих hh + 957 перенесённых web3
+    assert [o.status for o in report.sources.values()] == ["ok", "degraded"]
+    web3 = report.sources["web3"]
+    assert (web3.fresh, web3.prior, web3.carried, web3.total) == (0, 957, 957, 957)
+    assert len(repo.saved or []) == 1957
+    assert _meta(meta_path)[META_KEY] == {"hh": 1000, "web3": 957}
+    assert _report_json(run_path)["status"] == "degraded"
+
+
+def test_collapse_base_is_meta_pre_dedup_not_file(tmp_path, monkeypatch):
     # РЕГРЕССИЯ 08.08.2026: базой сравнения был POST-dedup файл (собрано 1000 -> сохранено 800),
     # поэтому сегодняшние 420 читались как «52 % от 800» и проходили гейт, хотя реальная
-    # просадка портала — 58 %.
-    repo, meta_path = _setup(
+    # просадка портала — 58 %. Теперь они переносятся, а не блокируют весь кеш.
+    _repo, meta_path, _run_path = _setup(
         tmp_path, monkeypatch,
         sources=["talanto"],
         cache=_batch("talanto", 800),                                  # post-dedup срез в файле
         today={"talanto": _batch("talanto", 420, start=10_000)},
         meta={"count": 800, META_KEY: {"talanto": 1000}})
 
-    result = asyncio.run(hh.collect(force=False))
+    report = asyncio.run(collect_mod.run_collect(force=False))
 
-    assert repo.saved is None                              # 420 < 1000 * 0.5 -> кеш не трогаем
-    assert len(result) == 800                              # вернулся прошлый срез целиком
-    assert _meta(meta_path)[META_KEY] == {"talanto": 1000}   # база сравнения не сдвинулась
+    assert report.degraded == ("talanto",)
+    assert report.sources["talanto"].prior == 1000
+    assert report.sources["talanto"].carried == 800
+    assert len(report.records) == 1220              # 420 свежих + 800 прошлых
+    assert _meta(meta_path)[META_KEY] == {"talanto": 1220}   # база = то, что реально в кеше
 
 
 @pytest.mark.parametrize("stored_meta", [
@@ -219,20 +280,23 @@ def test_collect_blocks_write_when_source_halves_against_pre_dedup_base(tmp_path
     {"count": 800, "pre_dedup_by_source": {"talanto": "1000"}},   # битый тип значения
     {"count": 800, "pre_dedup_by_source": {"talanto": -5}},       # отрицательный счётчик
 ])
-def test_collect_writes_pre_dedup_base_when_meta_has_none(tmp_path, monkeypatch, stored_meta):
-    # Первый прогон после апдейта: сравнивать не с чем, поэтому гейт НЕ блокирует
+def test_soft_gate_uses_cache_fallback_when_meta_has_no_base(tmp_path, monkeypatch, stored_meta):
+    # Первый прогон после апдейта: сравнивать не с чем, поэтому гейт НЕ флагит
     # (мягкий фолбэк на post-dedup кеш: 420 > 800 * 0.5), а базу записывает.
-    repo, meta_path = _setup(
+    repo, meta_path, _run_path = _setup(
         tmp_path, monkeypatch,
         sources=["talanto"],
         cache=_batch("talanto", 800),
         today={"talanto": _batch("talanto", 420, start=10_000)},
         meta=stored_meta)
 
-    result = asyncio.run(hh.collect(force=False))
+    report = asyncio.run(collect_mod.run_collect(force=False))
 
-    assert len(result) == 420
-    assert len(repo.saved) == 420
+    assert report.status == "ok"
+    assert report.degraded == ()
+    assert (report.sources["talanto"].prior, report.sources["talanto"].carried) == (800, 0)
+    assert len(report.records) == 420
+    assert len(repo.saved or []) == 420
     after = _meta(meta_path)
     assert after[META_KEY] == {"talanto": 420}     # база записана по СЕГОДНЯШНЕМУ pre-dedup
     assert after["count"] == 420                   # и дописана поверх свежей meta, а не вместо неё
@@ -241,9 +305,9 @@ def test_collect_writes_pre_dedup_base_when_meta_has_none(tmp_path, monkeypatch,
 def test_stored_base_holds_pre_dedup_volumes_not_what_survived_dedup(tmp_path, monkeypatch):
     # НАХОДКА 17 (вторая половина): база сравнения обязана хранить то, что портал РЕАЛЬНО
     # отдал. talanto переопубликовывает вакансии hh дословно, и кросс-портальный дедуп
-    # снимает копии уже после подсчёта by_src; запиши мы post-dedup число, завтрашний гейт
-    # снова сравнивал бы разное с разным — ровно тот дефект, который закрывался.
-    _repo, meta_path = _setup(
+    # снимает копии уже после подсчёта объёмов; запиши мы post-dedup число, завтрашний гейт
+    # снова сравнивал бы разное с разным.
+    _repo, meta_path, _run_path = _setup(
         tmp_path, monkeypatch,
         sources=["hh", "talanto"],
         cache=[],                                       # пустой кеш -> гейту сравнивать не с чем
@@ -251,46 +315,82 @@ def test_stored_base_holds_pre_dedup_volumes_not_what_survived_dedup(tmp_path, m
                "talanto": [_twin("talanto", i) for i in range(3)] + _batch("talanto", 1, start=90)},
         meta={})
 
-    result = asyncio.run(hh.collect(force=False))
+    result = asyncio.run(hh.collect(force=False))       # публичный контракт: список записей
 
+    assert [(r.vacancy.id, r.vacancy.source) for r in result[:1]] == [("hh-0", "hh")]
     assert len(result) == 4                             # три копии talanto схлопнулись в пользу hh
     assert _meta(meta_path)[META_KEY] == {"hh": 3, "talanto": 4}
 
 
 def test_collect_writes_cache_after_source_left_sources(tmp_path, monkeypatch):
     # БАГ 08.08.2026: web3 убран из SOURCES -> его 957 в базе валили гейт каждый прогон.
-    repo, meta_path = _setup(
+    repo, meta_path, _run_path = _setup(
         tmp_path, monkeypatch,
         sources=["hh"],
         cache=_batch("hh", 900) + _batch("web3", 957),
         today={"hh": _batch("hh", 1000, start=10_000)},
         meta={"count": 1857, META_KEY: {"hh": 1000, "web3": 957}})
 
-    result = asyncio.run(hh.collect(force=False))
+    report = asyncio.run(collect_mod.run_collect(force=False))
 
-    assert len(result) == 1000
-    assert len(repo.saved) == 1000
+    assert len(report.records) == 1000
+    assert report.sources["web3"].status == "disabled"
+    assert (report.sources["web3"].fresh, report.sources["web3"].carried) == (0, 0)
+    assert report.degraded == ()
+    assert len(repo.saved or []) == 1000
     assert _meta(meta_path)[META_KEY] == {"hh": 1000}   # выключенный портал ушёл и из базы
 
 
-def test_collect_blocks_write_when_enabled_source_returns_nothing(tmp_path, monkeypatch):
-    # web3 в SOURCES остался, а токен протух -> портал молча отдал []: это блок, не решение.
-    repo, meta_path = _setup(
+def test_all_sources_failing_does_not_overwrite_cache(tmp_path, monkeypatch):
+    # Свежих записей нет вовсе -> сохранять нечего: кеш остаётся прошлым, collected_at
+    # не двигается, а отчёт честно говорит `failed` и по каждому источнику — причину.
+    repo, meta_path, run_path = _setup(
+        tmp_path, monkeypatch,
+        sources=["hh"],
+        cache=_batch("hh", 900),
+        today={},
+        failing={"hh": RuntimeError("connection reset")},
+        meta={"count": 900, META_KEY: {"hh": 1000}})
+
+    report = asyncio.run(collect_mod.run_collect(force=False))
+
+    assert report.status == "failed"
+    assert report.saved is False
+    assert report.sources["hh"].status == "failed"
+    assert report.sources["hh"].error == "connection reset"
+    assert len(report.records) == 900                    # вернулся прошлый срез
+    assert repo.saved is None
+    assert _meta(meta_path)[META_KEY] == {"hh": 1000}
+    run = _report_json(run_path)
+    assert (run["status"], run["saved"], run["total"]) == ("failed", False, 900)
+
+
+def test_incomplete_list_is_a_failed_outcome_not_silence(tmp_path, monkeypatch):
+    # Неполный список портала раньше превращался в [] и терялся в логе. Теперь это `failed`
+    # у источника: видно в отчёте, а его прошлые записи переносятся мягким гейтом.
+    repo, _meta_path, run_path = _setup(
         tmp_path, monkeypatch,
         sources=["hh", "web3"],
         cache=_batch("hh", 900) + _batch("web3", 957),
-        today={"hh": _batch("hh", 1000, start=10_000), "web3": []},
+        today={"hh": _batch("hh", 1000, start=10_000)},
+        failing={"web3": ListIncomplete("4 из 10 страниц не отдались")},
         meta={"count": 1857, META_KEY: {"hh": 1000, "web3": 957}})
 
-    result = asyncio.run(hh.collect(force=False))
+    report = asyncio.run(collect_mod.run_collect(force=False))
 
-    assert repo.saved is None
-    assert len(result) == 1857
-    assert _meta(meta_path)[META_KEY] == {"hh": 1000, "web3": 957}
+    assert report.status == "degraded"
+    assert report.saved is True
+    assert report.degraded == ("web3",)
+    assert report.sources["web3"].status == "failed"
+    assert report.sources["web3"].error == "4 из 10 страниц не отдались"
+    assert report.sources["web3"].carried == 957
+    assert len(report.records) == 1957
+    assert len(repo.saved or []) == 1957
+    assert _report_json(run_path)["status"] == "degraded"
 
 
 def test_fresh_cache_short_circuits_collect_without_force(tmp_path, monkeypatch):
-    repo, _ = _setup(
+    repo, _meta_path, run_path = _setup(
         tmp_path, monkeypatch,
         sources=["hh"],
         cache=_batch("hh", 900),
@@ -298,15 +398,21 @@ def test_fresh_cache_short_circuits_collect_without_force(tmp_path, monkeypatch)
         meta={"count": 900, META_KEY: {"hh": 1000}},
         cache_fresh=True)
 
-    result = asyncio.run(hh.collect(force=False))
+    report = asyncio.run(collect_mod.run_collect(force=False))
 
-    assert len(result) == 900        # отдан кеш, сбор не запускался
+    assert report.status == "skipped"
+    assert report.saved is False
+    assert len(report.records) == 900        # отдан кеш, сбор не запускался
+    assert report.sources == {}              # пропуск источников не касается
     assert repo.saved is None
+    run = _report_json(run_path)
+    assert (run["schema"], run["status"], run["saved"], run["total"]) == (
+        1, "skipped", False, 900)
 
 
-def test_force_overwrites_cache_despite_collapse_and_rebases_gate(tmp_path, monkeypatch):
-    # Аварийный выход: --force снимает ОБА уровня защиты — и свежий кеш, и санити-гейт.
-    repo, meta_path = _setup(
+def test_force_saves_fresh_without_carry(tmp_path, monkeypatch):
+    # Аварийный выход: --force снимает ОБА уровня защиты — и свежий кеш, и гейт; переноса нет.
+    repo, meta_path, run_path = _setup(
         tmp_path, monkeypatch,
         sources=["hh"],
         cache=_batch("hh", 900),
@@ -314,18 +420,90 @@ def test_force_overwrites_cache_despite_collapse_and_rebases_gate(tmp_path, monk
         meta={"count": 900, META_KEY: {"hh": 1000}},
         cache_fresh=True)
 
-    result = asyncio.run(hh.collect(force=True))
+    report = asyncio.run(collect_mod.run_collect(force=True))
 
-    assert len(result) == 100
-    assert len(repo.saved) == 100
+    assert report.force is True
+    assert report.status == "ok"
+    assert report.degraded == ()
+    assert (report.sources["hh"].prior, report.sources["hh"].carried) == (0, 0)
+    assert len(report.records) == 100
+    assert len(repo.saved or []) == 100
     assert _meta(meta_path)[META_KEY] == {"hh": 100}   # новая база — то, что реально собрано
+    assert _report_json(run_path)["force"] is True
+
+
+def test_report_schema_and_fresh_counts_feed_the_next_gate(tmp_path, monkeypatch):
+    # Два прогона подряд. Отчёт — контракт с presentation, поэтому схема проверяется
+    # целиком; база следующего гейта берётся из объёмов прошлого отчёта, а не из meta:
+    # meta здесь намеренно слабее (400 < порога значимости) — иначе расхождение не видно.
+    _repo, meta_path, run_path = _setup(
+        tmp_path, monkeypatch,
+        sources=["hh"],
+        cache=[],
+        today={"hh": _batch("hh", 600)},
+        meta={})
+
+    first = asyncio.run(collect_mod.run_collect(force=False))
+    run = _report_json(run_path)
+
+    assert first.status == "ok"
+    assert set(run) == {"schema", "started_at", "finished_at", "status", "force", "saved",
+                        "total", "cache_before", "degraded", "sources"}
+    assert (run["schema"], run["status"], run["force"], run["saved"], run["total"]) == (
+        1, "ok", False, True, 600)
+    assert run["degraded"] == []
+    assert run["cache_before"] == {"collected_at": None, "count": None}
+    assert set(run["sources"]["hh"]) == {"status", "fresh", "prior", "carried", "total",
+                                         "enriched", "duration_s", "error"}
+    assert (run["sources"]["hh"]["status"], run["sources"]["hh"]["fresh"],
+            run["sources"]["hh"]["prior"], run["sources"]["hh"]["carried"],
+            run["sources"]["hh"]["error"]) == ("ok", 600, 0, 0, None)
+    assert isinstance(run["sources"]["hh"]["duration_s"], float)
+
+    # Второй прогон: портал просел до 250, meta-база лжёт (400 — ниже порога значимости).
+    atomic_write_json(meta_path, {"count": 600, META_KEY: {"hh": 400}})
+    monkeypatch.setattr(collect_mod, "get_source",
+                        lambda name, proxies=(): _StubSource(_batch("hh", 250, start=20_000)))
+
+    second = asyncio.run(collect_mod.run_collect(force=False))
+
+    assert second.degraded == ("hh",)                    # база 600 из отчёта, не 400 из meta
+    assert second.sources["hh"].prior == 600
+    assert (second.sources["hh"].fresh, second.sources["hh"].carried) == (250, 600)
+    assert len(second.records) == 850
+    assert _report_json(run_path)["sources"]["hh"]["fresh"] == 250
+
+
+def test_gate_base_after_degraded_run_includes_carried_records(tmp_path, monkeypatch):
+    # Один провальный день не обнуляет защиту источника на завтра. База следующего гейта —
+    # вклад источника в кеш (fresh + carried), как и `pre_dedup_by_source`, а не только
+    # сегодняшние 100: иначе вчерашний перенос в 1000 записей перестал бы считаться объёмом
+    # источника, и «просадка» после него не отличалась бы от роста с нуля.
+    _repo, _meta_path, _run_path = _setup(
+        tmp_path, monkeypatch,
+        sources=["hh"],
+        cache=_batch("hh", 1000),
+        today={"hh": _batch("hh", 100, start=10_000)},
+        meta={"count": 1000, META_KEY: {"hh": 1000}})
+
+    first = asyncio.run(collect_mod.run_collect(force=False))
+    assert (first.sources["hh"].fresh, first.sources["hh"].carried) == (100, 1000)
+    assert first.degraded == ("hh",)
+
+    monkeypatch.setattr(collect_mod, "get_source",
+                        lambda name, proxies=(): _StubSource(_batch("hh", 300, start=20_000)))
+    second = asyncio.run(collect_mod.run_collect(force=False))
+
+    assert second.sources["hh"].prior == 1100          # fresh + carried прошлого прогона
+    assert second.degraded == ("hh",)
+    assert second.sources["hh"].carried == 1100        # все прошлые записи источника
 
 
 def test_enrich_keeps_pre_dedup_base(tmp_path, monkeypatch):
     # Дозагрузка карточек тоже зовёт repo.save, а save_meta переписывает meta целиком.
     # Без переноса ключа enrich стирал бы базу гейта, и следующий сбор молча съезжал
     # на мягкий post-dedup фолбэк.
-    repo, meta_path = _setup(
+    repo, meta_path, _run_path = _setup(
         tmp_path, monkeypatch,
         sources=["talanto"],
         cache=_batch("talanto", 800),

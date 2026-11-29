@@ -135,8 +135,8 @@ class EmptyPageRetry:
     delay_max: float = 8.0
 
 
-#: Единственный экземпляр политики на все порталы: значения одинаковы у всех трёх
-#: (arbeitnow/himalayas/themuse), и раньше это были три копии полей CFG.
+#: Единственный экземпляр политики на все порталы: значения одинаковы у обоих
+#: (arbeitnow/himalayas), и раньше это были две копии полей CFG.
 EMPTY_PAGE_RETRY = EmptyPageRetry()
 
 
@@ -151,13 +151,12 @@ async def get_page_with_empty_retry(fetch: Callable[[], Awaitable[list[T]]], key
     полного среза легли 12 043 вакансии из 26 216. Пришли данные со второй-четвёртой попытки —
     это был троттлинг; пусто после всех — честный конец выдачи.
 
-    Лечение обязано жить в ОДНОМ месте: пока копий было три, урок инцидента применялся к
-    himalayas и не применялся к arbeitnow/themuse с той же схемой обхода (аудит 22.09.2026).
+    Лечение обязано жить в ОДНОМ месте: пока копий было две, урок инцидента применялся к
+    himalayas и не применялся к arbeitnow с той же схемой обхода (аудит 22.09.2026).
 
     На вход идёт ЗАМЫКАНИЕ, а не номер страницы: у arbeitnow и himalayas ключ — страница
-    (`page`/`offset`), у themuse к нему добавляется комбинация фильтров, и что именно
-    перепросить, знает только адаптер. `key` идёт в debug-строку («пусто было троттлингом,
-    ответ с попытки N») и в решении не участвует.
+    (`page`/`offset`), и что именно перепросить, знает адаптер. `key` идёт в debug-строку
+    («пусто было троттлингом, ответ с попытки N») и в решении не участвует.
     """
     data = await fetch()
     if data:
@@ -175,7 +174,7 @@ async def get_page_with_empty_retry(fetch: Callable[[], Awaitable[list[T]]], key
 
 
 def warn_if_hole(pages: list[int], chunks: list[list[dict[str, Any]]], *,
-                 source: str, query: str | None = None) -> None:
+                 source: str) -> None:
     """Обход прерывается на первой пустой странице. Если ПОСЛЕ неё в той же пачке страница
     отдала данные, пустая была ДЫРОЙ, а не концом выдачи: список не кончился, а обход всё
     равно остановлен, и хвост за пачкой не собран. Молчать про это нельзя — именно молчание
@@ -183,16 +182,13 @@ def warn_if_hole(pages: list[int], chunks: list[list[dict[str, Any]]], *,
 
     Это ЕДИНСТВЕННЫЙ сигнал недособранного хвоста у адаптеров с пачечным обходом, поэтому
     условие живёт в одном месте: правка в копии оставляла бы вторую копию молчащей.
-
-    `query` — комбинация фильтров themuse: без неё по логу не понять, в какой из девяти
-    выдач оборвался обход.
     """
     empty = [p for p, c in zip(pages, chunks) if not c]
     last_full = max((p for p, c in zip(pages, chunks) if c), default=0)
     if empty and empty[0] < last_full:
         log.warning("{}: обход оборван на ПУСТОЙ странице {}, но страница {} той же "
                     "пачки отдала данные — выдача НЕ кончилась, часть вакансий не собрана",
-                    f"{source} [{query}]" if query else source, empty[0], last_full)
+                    source, empty[0], last_full)
 
 
 def it_only(recs: list[VacancyRecord]) -> list[VacancyRecord]:
@@ -209,8 +205,8 @@ def it_only(recs: list[VacancyRecord]) -> list[VacancyRecord]:
 def is_it_only_survivor(rec: VacancyRecord) -> bool:
     """Прошла ли ОДНА запись IT-фильтр — поштучный вариант `it_only`.
 
-    Так отсеивают himalayas и themuse: карточка нормализуется сразу, и выбросить не-IT в тот
-    же момент дешевле, чем копить её полный HTML описания до конца обхода.
+    Так отсеивает himalayas: карточка нормализуется сразу, и выбросить не-IT в тот же момент
+    дешевле, чем копить её полный HTML описания до конца обхода.
     """
     return rec.vacancy.role.is_it or not GLOBAL_SOURCES_IT_ONLY
 
@@ -241,9 +237,14 @@ class HHSource(Source):
 
     def __init__(self, proxies: list[str] | None = None, **_: Any):
         self._proxies = proxies or []
+        # Список собрался, но enrich оборван предохранителем. Оркестратор читает этот
+        # флаг после collect(): иначе отчёт показывал бы status=ok при 49 описаниях из 20k.
+        self.enrich_error: str | None = None
 
     async def collect(self) -> list[VacancyRecord]:
         client = HHHtmlClient(proxies=self._proxies)
-        return await client.collect_all()   # source="hh" проставляется в _record_from_search_item
+        records = await client.collect_all()   # source="hh" проставляется в _record_from_search_item
+        self.enrich_error = client.enrich_error
+        return records
 
 # Прочие источники (hirify) регистрируются в sources/__init__.py импортом их модулей.

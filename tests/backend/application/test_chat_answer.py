@@ -64,6 +64,11 @@ def test_specific_practice_over_known_tech_is_silent():
     assert suggest("Есть ли опыт работы с Docker?", PROF)["rule"] == "has_exp_yes"
 
 
+def test_malformed_practice_question_is_skipped_not_crashing():
+    prof = {"answers": {"practices": [{"q": 123, "a": "не должно уйти"}]}}
+    assert A._practice_answer("расскажите про тестирование", prof["answers"], "ru") is None
+
+
 def test_past_stack_without_particle_li():
     # БАГ 20.07: «У вас есть опыт с C#?» -> молчали, т.к. regex требовал «есть ЛИ»
     prof = {"answers": {"stack": ["Python"], "stack_past": ["C#", ".NET"]}}

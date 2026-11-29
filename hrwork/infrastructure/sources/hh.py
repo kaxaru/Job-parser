@@ -17,9 +17,11 @@ from typing import Any
 from urllib.parse import urlencode
 
 from hrwork.config import (
+    ACCOUNT_DIR,
     CITIES,
     CONCURRENCY,
     HH_ENRICH_BATCH_MULT,
+    HH_ENRICH_STOP_AFTER_EMPTY,
     MAX_PAGES,
     PAGE_DELAY,
     PER_PAGE,
@@ -34,7 +36,7 @@ from hrwork.domain.schedule import Schedule
 from hrwork.infrastructure import storage
 from hrwork.infrastructure.net.http import fetch_bytes
 from hrwork.infrastructure.sources.text import strip_html
-from hrwork.infrastructure.storage import VacancyRecord
+from hrwork.infrastructure.storage import VacancyRecord, hh_cookies, read_json_or
 
 
 # ── Конфиг сбора HH (транспорт). Тяжелее hirify (DDoS-Guard) — больше попыток, выше потолок паузы. ──
@@ -45,10 +47,12 @@ class HhCfg:
     backoff_start: float = 1.0
     backoff_max: float = 20.0
     enrich_log_every: int = 500    # прогресс-лог enrich: раз в N обработанных карточек
+    enrich_stop_after_empty: int = HH_ENRICH_STOP_AFTER_EMPTY   # 0 -> без предохранителя
 
 
 CFG = HhCfg()
 SEARCH_URL = f"{CFG.base}/search/vacancy"
+HH_STATE_FILE = ACCOUNT_DIR / "hh_state.json"   # storage_state браузера (куки сессии)
 # UA общий (импортируется hirify и autoclick) — оставляем на уровне модуля.
 BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
@@ -66,6 +70,33 @@ def _extract_state(html: str) -> dict[str, Any] | None:
         return state
     except json.JSONDecodeError:
         return None
+
+
+def _cookie_header(jar: dict[str, str]) -> str:
+    """Словарь кук -> строка `Cookie` для curl. Пусто -> пустая строка."""
+    return "; ".join(f"{name}={value}" for name, value in jar.items())
+
+
+def _vacancy_view(state: dict[str, Any] | None) -> dict[str, Any]:
+    """Тело карточки HH из текущей или прежней схемы `HH-Lux-InitialState`.
+
+    Новая (29.11.2026): `vacancyView.vacancyFull.vacancy`; старая: сам `vacancyView`.
+    Неизвестная форма -> пустой словарь, вызывающий не падает.
+    """
+    view = (state or {}).get("vacancyView") or {}
+    full = view.get("vacancyFull")
+    nested = full.get("vacancy") if isinstance(full, dict) else None
+    return nested if isinstance(nested, dict) and nested else (
+        view if isinstance(view, dict) else {})
+
+
+def _key_skills(raw: Any) -> list[str]:
+    """`keySkills` в двух формах: список строк (новая) или `{"keySkill": [...]}` (старая)."""
+    if isinstance(raw, dict):
+        raw = raw.get("keySkill") or []
+    if not isinstance(raw, list):
+        return []
+    return [str(s) for s in raw if s]
 
 
 def _work_formats(item: dict[str, Any]) -> list[str]:
@@ -146,6 +177,14 @@ class HHHtmlClient:
         self.sem = asyncio.Semaphore(CONCURRENCY)
         self.proxies = proxies or []
         self._rr = 0  # round-robin указатель по списку прокси
+        # 29.11.2026: без кук сессии `/vacancy/<id>` отдаёт DDoS-Guard/HTML без
+        # HH-Lux-InitialState, то есть enrich не получал НИ ОДНОГО описания. Поиск
+        # работает и без кук, поэтому дефект был виден только по нулям описаний.
+        self._cookie = _cookie_header(hh_cookies(read_json_or(HH_STATE_FILE, {})))
+        # Последний enrich мог быть оборван предохранителем: список вакансий при этом
+        # собран, но описаний почти нет. Источник отдаёт флаг наружу, чтобы отчёт сбора
+        # пометил его degraded, а не «ok» с enriched=49.
+        self.enrich_error: str | None = None
 
     def _next_proxy(self) -> str | None:
         if not self.proxies:
@@ -156,7 +195,8 @@ class HHHtmlClient:
 
     async def _curl(self, url: str) -> str | None:
         headers = {"User-Agent": BROWSER_UA, "Accept-Language": "ru-RU,ru;q=0.9"}
-        out = await fetch_bytes(url, headers=headers, proxy=self._next_proxy())
+        out = await fetch_bytes(url, headers=headers, proxy=self._next_proxy(),
+                                cookie=self._cookie or None)
         return out.decode("utf-8", "replace") if out else None
 
     async def _get_state(self, url: str, retries: int = CFG.retry_attempts) -> dict[str, Any] | None:
@@ -190,28 +230,34 @@ class HHHtmlClient:
 
         Текст = keySkills + очищенное описание; HTML — исходное описание hh
         (с разметкой) для рендера в ленте.
+
+        29.11.2026 HH переехал на вложенную схему: данные карточки теперь лежат в
+        `vacancyView.vacancyFull.vacancy`, а `keySkills` — плоский список. Старый путь
+        (`vacancyView.description` + `keySkills.keySkill`) молча давал пустоту на КАЖДОЙ
+        карточке; поддерживаем обе формы, чтобы старые ответы/фикстуры не ломались.
         """
         try:
             state = await self._get_state(f"{CFG.base}/vacancy/{vac_id}")
         except Exception as e:
             log.debug("Карточка {} не получена: {}", vac_id, e)
             return "", ""
-        view = (state or {}).get("vacancyView") or {}
-        skills = (view.get("keySkills") or {}).get("keySkill") or []
+        view = _vacancy_view(state)
+        skills = _key_skills(view.get("keySkills"))
         desc_html = view.get("description") or ""
         await asyncio.sleep(PAGE_DELAY)
         techs_text = " ".join(skills) + " " + strip_html(desc_html)
         return techs_text, desc_html
 
-    async def _enrich(self, rec: VacancyRecord) -> None:
+    async def _enrich(self, rec: VacancyRecord) -> bool:
         text, desc_html = await self._fetch_detail(rec.vacancy.id)
         if not (text.strip() or desc_html):
-            return   # сбой сети/блок — не затираем ранее добытые описания
+            return False  # сбой сети/блок — не затираем ранее добытые описания
         rec.requirement = text
         rec.description_html = desc_html
         rec.enriched = True
         rec.enriched_at = storage.now_iso()              # реальная дозагрузка -> метка времени
         _rebuild_techs(rec)                              # техи/роль из полного текста карточки
+        return True
 
     async def run_enrich(self, records: list[VacancyRecord],
                          skip_filled: bool = False) -> None:
@@ -236,14 +282,26 @@ class HHHtmlClient:
                 continue
             todo.append(r)
         log.info("Карточек: кеш {}, к загрузке {} из {}", reused, len(todo), len(records))
+        self.enrich_error = None
         done = 0
+        empty_streak = 0
         batch = CONCURRENCY * HH_ENRICH_BATCH_MULT
         for i in range(0, len(todo), batch):
             chunk = todo[i:i + batch]
-            await asyncio.gather(*(self._enrich(r) for r in chunk))
+            results = await asyncio.gather(*(self._enrich(r) for r in chunk))
+            empty_streak = 0 if any(results) else empty_streak + len(chunk)
             done += len(chunk)
             if done % CFG.enrich_log_every < batch:
                 log.info("  карточек обработано: {}/{}", done, len(todo))
+            if CFG.enrich_stop_after_empty and empty_streak >= CFG.enrich_stop_after_empty:
+                self.enrich_error = (
+                    f"{empty_streak} карточек подряд без описания; "
+                    f"остальные {len(todo) - done} остались без описания")
+                log.error("HH: {} карточек подряд без описания — enrich остановлен. "
+                          "Проверь сессию {} (--login) и доступ к /vacancy/<id>; "
+                          "остальные {} карточек останутся без описания.",
+                          empty_streak, HH_STATE_FILE, len(todo) - done)
+                break
 
     async def _collect_city(self, query: str, area_id: str, city: str) -> list[VacancyRecord]:
         """Все страницы одного города по одному запросу (страницы — последовательно)."""

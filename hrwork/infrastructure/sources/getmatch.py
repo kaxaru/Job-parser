@@ -15,12 +15,17 @@
 
 Авторизация не нужна — API отвечает анонимно (проверено 01.08.2026). Отклики через
 Playwright сюда неприменимы: карточка открывается прямой ссылкой.
+
+29.11.2026 локальный DNS-резолвер перестал отвечать на getmatch.ru: curl обрывался на
+«Could not resolve host», хотя через DoH портал отдаёт 200. Поэтому запросы идут с
+`config.GETMATCH_DOH_URL` (curl --doh-url); пустое значение возвращает системный DNS.
 """
 import asyncio
 from dataclasses import dataclass
 from typing import Any
 
 from hrwork.config import (
+    GETMATCH_DOH_URL,
     GETMATCH_ENRICH_CONCURRENCY,
     GETMATCH_ENRICH_MAX,
     GETMATCH_PAGE_CONCURRENCY,
@@ -37,7 +42,8 @@ from hrwork.infrastructure.net.http import RETRY_PATIENT, RetryPolicy, fetch_jso
 from hrwork.infrastructure.sources.text import strip_html
 from hrwork.infrastructure.storage import VacancyRecord
 
-from .base import Source, check_list_complete, normalize_each, register_source
+from .base import Source, check_list_complete, register_source
+from .enrich import EnrichPlan, enrich_with_cache
 from .hh import BROWSER_UA
 
 SITE = "https://getmatch.ru"
@@ -53,6 +59,9 @@ class GetmatchCfg:
     page_conc: int = GETMATCH_PAGE_CONCURRENCY
     enrich_conc: int = GETMATCH_ENRICH_CONCURRENCY
     enrich_max: int = GETMATCH_ENRICH_MAX
+    # DoH-резолв: системный DNS перестаёт отвечать на getmatch.ru (29.11.2026), а через
+    # DoH портал отдаёт 200. Пусто -> обычный резолвер.
+    doh_url: str = GETMATCH_DOH_URL
     # Доля списка, которую можно недобрать молча (сверку делает base.check_list_complete).
     # ПОРОГ 25 % намеренно ГРУБЕЕ, чем 2 % у hirify/talanto: getmatch маленький (~740
     # активных вакансий), и одна страница — это сразу 13.5 % портала. Ронять из-за неё весь
@@ -82,6 +91,11 @@ _NO_PLACE_LABELS = frozenset({"весь мир", "worldwide"})
 def _sig(it: dict[str, Any]) -> str:
     """Маркер изменения карточки: у getmatch правки публикации двигают published_at."""
     return str(it.get("published_at") or "")
+
+
+def _cache_key(it: dict[str, Any]) -> str:
+    """Ключ записи в общем кеше описаний; один и тот же в `vid=` и в цикле enrich."""
+    return f"getmatch_{it.get('id')}"
 
 
 def _city(it: dict[str, Any]) -> str:
@@ -179,7 +193,7 @@ def _normalize(it: dict[str, Any], full: dict[str, Any] | None = None,
     company = it.get("company") or {}
     published = it.get("published_at")
     vac = build_vacancy(
-        vid=f"getmatch_{it.get('id')}",         # неймспейс — не сталкивается с id HH/hirify/talanto
+        vid=_cache_key(it),                     # неймспейс — не сталкивается с id HH/hirify/talanto
         name=name,
         city=_city(it),
         city_id="",
@@ -213,7 +227,8 @@ class GetmatchSource(Source):
         headers = {"User-Agent": BROWSER_UA, "Accept": "*/*",
                    "x-client-platform": "web", "Referer": f"{SITE}/vacancies"}
         payload: dict[str, Any] | None = await fetch_json_retry(
-            url, headers=headers, policy=CFG.retry, log_context=f"getmatch {url}")
+            url, headers=headers, policy=CFG.retry, doh_url=CFG.doh_url or None,
+            log_context=f"getmatch {url}")
         return payload
 
     async def _get_page(self, offset: int) -> dict[str, Any] | None:
@@ -273,42 +288,24 @@ class GetmatchSource(Source):
         log.info("getmatch: список собран — {} вакансий (промо-анонсов отброшено {})",
                  len(items), promo)
 
-        # Этап 2: инкрементальная дозагрузка карточек (описание + грейд).
-        cache = storage.load_desc_cache()
-        reuse: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        todo: list[dict[str, Any]] = []
-        for it in items:
-            hit = cache.get(f"getmatch_{it.get('id')}")
-            if storage.cache_hit_usable(hit, _sig(it)):
-                reuse.append((it, hit))
-            else:
-                todo.append(it)
-        todo.sort(key=lambda it: str(it.get("published_at") or ""), reverse=True)
-        to_enrich, list_only = todo[:CFG.enrich_max], todo[CFG.enrich_max:]
-
-        esem = asyncio.Semaphore(CFG.enrich_conc)
-
-        async def _fetch_full(it: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
-            async with esem:
-                full = await self._get_one(it.get("id"))
-            return it, full
-
-        def _from_cache(pair: tuple[dict[str, Any], dict[str, Any]]) -> VacancyRecord:
-            it, hit = pair
-            return _normalize(it, cached_desc=hit["description_html"], enriched_at=hit.get("at"),
-                              cached_exp=_cached_experience(hit))
-
-        def _from_full(pair: tuple[dict[str, Any], dict[str, Any] | None]) -> VacancyRecord:
-            return _normalize(pair[0], pair[1])
-
-        fetched = list(await asyncio.gather(*(_fetch_full(it) for it in to_enrich))) if to_enrich else []
-        # Нормализация — через normalize_each: кривая карточка портала не должна ронять
-        # источник целиком (иначе санити-гейт видит нулевой срез и морозит кеш всех порталов).
-        out = normalize_each(reuse, _from_cache, source="getmatch")
-        enriched = normalize_each(fetched, _from_full, source="getmatch")
-        out += enriched
-        # без карточки — доберём следующим прогоном
-        out += normalize_each(list_only, _normalize, source="getmatch")
-        log.info("getmatch: собрано {} (кеш {}, дозагружено {}, только список {})",
-                 len(out), len(reuse), len(enriched), len(list_only))
-        return out
+        plan = EnrichPlan(
+            source="getmatch",
+            budget=CFG.enrich_max,
+            concurrency=CFG.enrich_conc,
+            cache_key=_cache_key,
+            sig=_sig,
+            freshness=lambda it: str(it.get("published_at") or ""),
+            # карточка без description — не «пустая вакансия»: если для этой версии уже
+            # скачано описание и грейд, они переживают прогон.
+            missing=lambda full: not (full or {}).get("description"),
+        )
+        return await enrich_with_cache(
+            items,
+            plan=plan,
+            fetch=lambda it: self._get_one(it.get("id")),
+            normalize_cached=lambda it, hit: _normalize(
+                it, cached_desc=hit["description_html"], enriched_at=hit.get("at"),
+                cached_exp=_cached_experience(hit)),
+            normalize_fetched=lambda it, full: _normalize(it, full),
+            normalize_plain=_normalize,
+        )

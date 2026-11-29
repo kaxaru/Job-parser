@@ -2,9 +2,10 @@
 
 Портфолио-проект уровня Data / Analytics Engineer на реальных данных вакансий
 из кеша родительского проекта (`../data/vacancies_raw.json`, ~460 МБ). Порталы задаёт
-родитель — `hrwork/config.py::SOURCES`, по умолчанию их девять (hh, hirify, talanto,
-getmatch, arbeitnow, himalayas, web3, themuse, jobicy); стенд ничего не собирает сам
-и берёт срез как есть.
+родитель — `hrwork/config.py::SOURCES`, по умолчанию их шестнадцать (hh, hirify, talanto,
+getmatch, arbeitnow, himalayas, web3, jobicy, greenhouse, ashby, devitjobs, habr, djinni,
+weworkremotely, lever, smartrecruiters); стенд ничего
+не собирает сам и берёт срез как есть.
 
 Один и тот же extract + transform питает **три хранилища**, все показаны в одном BI,
 оркестрация — Airflow, наблюдаемость — Grafana + Loki.

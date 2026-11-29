@@ -76,21 +76,27 @@
 ## Запуск
 
 ```
-pytest                                      # 3059 тестов бэкенда: 3053 pass + 6 opt-in skip
+pytest                                      # 3253 теста бэкенда: 3247 pass + 6 opt-in skip
+pytest -m integration                       # 8 герметичных интеграционных: сокет + FS
 pytest tests/backend/domain                 # один слой
-npm test                                    # 287 тестов фронта в 62 сюитах (node:test)
+npm test                                    # 352 теста фронта в 74 сюитах (node:test)
 npm run lint                                # biome
 ruff check .
 mypy                                        # строгая проверка типов (mypy.ini)
 ```
 
-Числа в этом файле — с прогона 21.09.2026 (`pytest --collect-only -q`); слои `domain/`,
-`application/`, `infrastructure/` и `presentation/` пересчитаны 23.09.2026 по правкам волны
-22.09.2026 (`domain` — удаление мёртвого `parsing.py::_salary_mid` с пятью тестами; `application` —
-`store.commit_applied` и стражи `APPLY_LABELS`; `infrastructure` — блокировка очереди ожидания и
-сведение сетевой обвязки источников; `presentation` — стражи моста и CSV). Разбивки слоёв в сумме дают общее число:
-959 + 1060 + 514 + 270 + 256 = 3059. Если сумма перестала сходиться — устарел этот файл,
+Числа в этом файле — с прогона 29.11.2026 (`pytest --collect-only -q`), после удаления
+мёртвого themuse-адаптера и его тестов; в набор уже входят новые источники, добавленные
+в тот же день. Всего pytest собирает **3261** тест: 3253 unit/contract по умолчанию и
+8 интеграционных, отфильтрованных `-m "not integration"`. Разбивки backend-слоёв в сумме
+дают 3253:
+997 + 1080 + 630 + 286 + 260 = 3253. Если сумма перестала сходиться — устарел этот файл,
 а не арифметика.
+
+Интеграционные тесты (`tests/integration/`) герметичны: живой `ThreadingHTTPServer` на
+localhost-сокете с портом 0, реальный `JsonVacancyRepository` на `tmp_path` и `hh.collect()`
+с фейковым `Source`. Сеть, Chromium, PostgreSQL и `data/` владельца не нужны, поэтому шаг
+`pytest -q -m integration` идёт в той же CI-job `scraper`, а не отдельной job.
 
 **mypy — strict, ноль ошибок.** Область: пакет `hrwork` + `hh.py` (`dwh_demo` исключён —
 у него свой стек и свои конфиги). Внешние библиотеки без стабов (playwright, plotly,
@@ -154,9 +160,9 @@ npm test -> biome lint.
 на примере. `pytest_configure` вызывается до сборки.
 
 Отсюда правило: **conftest стартового пути не имеет права импортировать `hrwork` на уровне
-модуля.** Conftest'ы `testpaths = tests/backend` грузятся РАНЬШЕ `pytest_configure` корневого,
-и такой импорт испёк бы конфигурацию до подкладывания профиля. Порядок не предполагается,
-а стережётся: `tests/backend/test_profile_isolation.py::test_profile_fallback_precedes_config_import`
+модуля.** Conftest'ы `tests/backend` и `tests/integration` грузятся РАНЬШЕ `pytest_configure`
+корневого, и такой импорт испёк бы конфигурацию до подкладывания профиля. Порядок не
+предполагается, а стережётся: `tests/backend/test_profile_isolation.py::test_profile_fallback_precedes_config_import`
 читает флаг `_config_imported_at_configure` через session-фикстуру `config_imported_at_configure`.
 
 **Фикстуры `tests/backend/conftest.py` — вторая половина той же задачи** (находка 57):
@@ -182,27 +188,32 @@ npm test -> biome lint.
 
 ```
 tests/
-├─ backend/                   3059
-│  ├─ domain/                  959  VO, классификация, парсинг, дедуп, период зарплаты,
+├─ backend/                   3253
+│  ├─ domain/                  997  VO, классификация, парсинг, дедуп, период зарплаты,
 │  │                                грейд, формы оформления, страж пресина
-│  ├─ application/            1060  отбор кандидатов, чаты, intent/rephrase, формы-анкеты
+│  ├─ application/            1080  отбор кандидатов, чаты, intent/rephrase, формы-анкеты
 │  │                                (RFC-003), владение пулом двух аккаунтов (RFC-004),
 │  │                                воронка автоотказов, аналитика, фасады
-│  ├─ infrastructure/          514  двенадцать источников, сеть, хранилище, поиск,
+│  ├─ infrastructure/          630  шестнадцать источников, сеть, хранилище, поиск,
 │  │                                LLM-транспорт
-│  ├─ presentation/            270  сервер, графики, дашборд, фид, отчёты, санитайзер
-│  └─ (корень backend/)        256  кросс-слойное: пути и режимы аккаунтов, санити-гейт
+│  ├─ presentation/            286  сервер, графики, дашборд, фид, отчёты, санитайзер
+│  └─ (корень backend/)        260  кросс-слойное: пути и режимы аккаунтов, санити-гейт
 │                                   сбора, изоляция от профиля, личные настройки,
 │                                   маскировка лога
-└─ feed/                       287  фронт в 62 сюитах, гоняется node:test — НЕ pytest
+├─ integration/                  8  живой HTTP-сервер на localhost-сокете (6) и
+│                                   `hh.collect` на реальном JSON-репозитории (2)
+└─ feed/                       352  фронт в 74 сюитах, гоняется node:test — НЕ pytest
 ```
 
-Перекос в сторону `domain/` кажущийся: 583 из 959 — параметризованный страж пресина
+`testpaths = tests/backend tests/integration`: `tests/feed/` исключён, иначе pytest
+пытается собирать `tests/feed/*.js`; фронт запускается своим раннером через `npm test`.
+Маркер `integration` ставится автоматически по месту файла (`tests/integration/conftest.py`
+проверяет путь item'а) и продублирован `pytestmark` в каждом модуле; `addopts` содержит
+`-m "not integration"`, поэтому обычный `pytest` остаётся быстрым и не поднимает сокет.
+
+Перекос в сторону `domain/` кажущийся: 583 из 997 — параметризованный страж пресина
 (`test_prescreen.py`: 145 фрагментов словаря × 4 обёртки + 3 корпусных теста). Без него
 слой весит 376 тест.
-
-`testpaths = tests/backend` сужен намеренно: иначе pytest пытается собирать
-`tests/feed/*.js`. Фронт запускается своим раннером через `npm test`.
 
 Файл кладётся по **основному предмету теста**, а не по всем импортам:
 `test_collect_guard.py` импортирует `hrwork.config`, но проверяет `hh.py::_degraded_source`,
@@ -213,33 +224,42 @@ tests/
 ## Правила `pytest.ini`
 
 ```ini
-addopts = -ra --strict-markers --strict-config
+addopts = -ra --strict-markers --strict-config -m "not integration"
 xfail_strict = true
 markers =
     slow: тяжёлые прогоны по полному кешу вакансий (opt-in через переменную окружения)
+    integration: герметичные тесты с живым localhost-сокетом и реальным FS-хранилищем
 ```
 
 - **`--strict-markers`** — незарегистрированный маркер становится ошибкой. Без него
   опечатка в `@pytest.mark.uint` молча выключала бы тест
 - **`--strict-config`** — опечатка в самом `pytest.ini` тоже ошибка, а не тихий игнор
+- **`-m "not integration"`** — интеграционные не тормозят обычный прогон; запускаются
+  осознанно: `pytest -m integration`
 - **`xfail_strict`** — внезапно прошедший `xfail` считается провалом: баг починен,
   метку пора снять
 - **`-ra`** — сводка по non-pass в конце, чтобы пропуски не терялись в выводе
 
 ## Пирамида
 
-Основание — юниты на чистых функциях: классификация, отбор кандидатов, VO, ACL.
-Интеграция — точечно, там, где есть внешний контракт. E2E нет и не будет: единственный
-сквозной путь отправляет реальные отклики.
+Три уровня, каждый отвечает на свой класс поломок:
 
-Playwright-путь покрыт **вокруг браузера**: `pick_candidates`, квота, lock тестируются
-без Chromium, потому что вынесены в чистые модули. Это и было причиной их выноса.
+| Уровень | Где | Что настоящее | Когда гоняется |
+|---|---|---|---|
+| Unit/contract | `tests/backend/` | чистые функции и VO; внешний мир — mock | каждый `pytest`, 3232 теста |
+| Hermetic integration | `tests/integration/` | localhost-сокет, `JsonVacancyRepository` на `tmp_path`, `hh.collect`; фейковый только `Source` | `pytest -m integration`, 8 тестов |
+| DWH integration | `dwh_demo/tests/` | живые PostgreSQL/ClickHouse в Docker | отдельный стек и `pytest.ini` |
+
+E2E нет и не будет: единственный сквозной путь отправляет реальные отклики. Обходной
+путь — только ручной `--apply-limit 1..5` на живом прогоне, не тест. Playwright-путь
+покрыт **вокруг браузера**: `pick_candidates`, квота, lock тестируются без Chromium,
+потому что вынесены в чистые модули. Это и было причиной их выноса.
 
 ## Python-тесты
 
 Числа в скобках — собранные случаи (с учётом параметризации), не функции.
 
-**`backend/domain/`** — 959
+**`backend/domain/`** — 997
 
 - `test_prescreen.py` (583, один `slow`) — эквивалентность подстрочного пресина эталонному
   regex; 145 фрагментов словаря × 4 обёртки
@@ -247,12 +267,14 @@ Playwright-путь покрыт **вокруг браузера**: `pick_candid
   (включая границу GenAI/Data-ML) и языки из тайтла (`langs_in_title`)
 - `test_grade.py` (50) — VO `Grade`: ОДИН словарь тайтлов на чаты и анкеты (до 07.08.2026
   копий было две, и их лексиконы разошлись) + страж намеренных расхождений с `_GRADE_TO_EXP`
+- `test_experience.py` (17) — `Experience.from_title`: границы слов против `middleware` -> middle
+  и `internal` -> intern; `from_grades` по-прежнему принимает ярлыки порталов
 - `test_employment.py` (42) — VO `Employment`: словарь форм оформления, два контракта разбора
   (`from_code` мягкий / `from_label` строгий), объединение структурного поля портала с
   найденным в тексте, своя сигнатура кеша
-- `test_domain_vo.py` (34) — `Schedule` / `Experience` / `Salary`: `is_remote_like`
+- `test_domain_vo.py` (47) — `Schedule` / `Experience` / `Salary`: `is_remote_like`
   (REMOTE+HYBRID), границы вилки через `is None`, идемпотентность `.net()`
-- `test_salary_period.py` (30) — VO `SalaryPeriod` и `Salary.monthly`: разбор диалектов
+- `test_salary_period.py` (38) — VO `SalaryPeriod` и `Salary.monthly`: разбор диалектов
   порталов, инференс по величине, пересчёт час/год -> месяц. Инвариант домена: вся вилка
   внутри системы месячная
 - `test_role.py` (27) — VO `Role` (18 членов) + страж дрейфа с `config.ROLE_PATTERNS`
@@ -330,27 +352,39 @@ Playwright-путь покрыт **вокруг браузера**: `pick_candid
   и `TransportStatus` есть подпись для ленты, подписи непусты и различны, транспортные коды
   совпадают с wire-строками `server.py::_apply_post`
 
-**`backend/infrastructure/`** — 514
+**`backend/infrastructure/`** — 630
 
-Больше половины слоя — ACL двенадцати источников: маппинг внешней схемы в домен, сеть
+Больше половины слоя — ACL шестнадцати источников: маппинг внешней схемы в домен, сеть
 не трогается.
 
-- `test_talanto.py` (62) — ACL talanto -> `VacancyRecord`, `_meta_header`, `_sig`, порядок
+- `test_talanto.py` (63) — ACL talanto -> `VacancyRecord`, `_meta_header`, `_sig`, порядок
   выдачи бюджета обогащения
-- `test_getmatch.py` (53) — ACL getmatch, `_normalize` / `_sig`, gross -> net, грейд из
+- `test_getmatch.py` (55) — ACL getmatch, `_normalize` / `_sig`, gross -> net, грейд из
   кеша описаний, плоский текст карточки в `requirement`
-- `test_hirify.py` (32) — ACL hirify, инференс периода зарплаты, четвёртый путь описания
+- `test_hirify.py` (33) — ACL hirify, инференс периода зарплаты, четвёртый путь описания
   (протухший кеш как фолбэк)
 - `test_search.py` (34) — сборка SQL поиска без БД: фильтры, режимы, класс свежести
-- `test_themuse_jobicy.py` (27) — themuse и jobicy: у обоих грейд есть полем, шкалы разные;
-  проверяется их выравнивание в одну корзину
+- `test_jobicy.py` (14) — jobicy: грейд приходит полем, шкала выравнивается в доменные
+  корзины `Experience`
+- `test_habr.py` (29) — Хабр Карьера: JSON-LD-описание, месячная вилка `rur`, границы
+  страниц и протухший кеш на сбойной дозагрузке
+- `test_djinni.py` (17) — Djinni: hybrid-first в текстовой эвристике, грейд из тайтла,
+  RFC 822 даты
+- `test_weworkremotely.py` (14) — WWR: `Company: Position`, география найма, полный
+  снимок или `ListIncomplete` при сбое любого фида
+- `test_rss.py` (17) — общий RSS-конверт (включая default namespace), slug/sig/url и
+  RFC 822 -> ISO
+- `test_source_registry.py` (16) — каждое имя `config.SOURCES` зарегистрировано в реестре
 - `test_global_sources.py` (23) — arbeitnow и himalayas: общие job-борды, отсев не-IT на входе
-- `test_ats_sources.py` (29) — greenhouse и ashby: двойное экранирование описания у первого,
+- `test_lever.py` (6) — Lever: голый массив, `workplaceType`, интервал вилки и миллисекундный `createdAt`
+- `test_smartrecruiters.py` (9) — SmartRecruiters: пагинация по `totalFound`, сбой страницы не отдаёт
+  частичный борд, сбой детали не теряет карточку
+- `test_ats_sources.py` (34) — greenhouse, ashby и общий `bare_list`: двойное экранирование описания у первого,
   `workplaceType` против врущего `isRemote` у второго, вилка из структурного компонента
   и запрет на превращение `employmentType` в форму оформления
 - `test_devitjobs.py` (24) — devitjobs: визовое поле читается словом, а не булевой истинностью
   непустой строки; стек детектится без описания, которого у эндпоинта нет
-- `test_http_backend.py` (29) — контракт сетевого примитива: оба бэкенда отвечают одинаково
+- `test_http_backend.py` (35) — контракт сетевого примитива: оба бэкенда отвечают одинаково
   (не-200 / пусто / сбой -> None), редиректы, разделитель `--`, пароль прокси не в argv; плюс
   сам ретрай-цикл (`fetch_json_retry`/`fetch_bytes_retry`): число попыток и пауз из `RetryPolicy`,
   потолок бэкоффа, ретрай на битый JSON и `parse -> None`, но НЕ на исключение из `parse` (на этом
@@ -369,7 +403,7 @@ Playwright-путь покрыт **вокруг браузера**: `pick_candid
   `enqueue` из двух процессов не теряет запись (блокировка очереди)
 - `test_list_completeness.py` (16) — сверка полноты списка: одна функция `base.py` на все
   постраничные адаптеры, пороги живут у адаптеров
-- `test_pagination_integrity.py` (16) — целостность обхода arbeitnow/themuse: пустая страница
+- `test_pagination_integrity.py` (9) — целостность обхода arbeitnow: пустая страница
   != конец выдачи
 - `test_rates.py` (24) — FX: алиасы, TTL/кеш, фолбэк при сбое, HTTP-код до `json.loads`
 - `test_hh_api.py` (13) — официальный API hh.ru: OAuth-ссылка, срок жизни токена, обновление
@@ -405,7 +439,7 @@ Playwright-путь покрыт **вокруг браузера**: `pick_candid
 
 - `test_profile_settings.py` (138) — личные настройки живут в `resume_profile.json`,
   а не в исходниках: город, поисковые запросы, тексты писем, чёрные списки
-- `test_collect_guard.py` (20) — санити-гейт сбора и контракт meta-ключа `pre_dedup_by_source`
+- `test_collect_guard.py` (24) — мягкий санити-гейт, перенос прошлого среза и контракт meta-ключа `pre_dedup_by_source`
 - `test_profile_isolation.py` (17) — прогон не зависит от личного профиля запускающего
   (в том числе: фолбэк профиля опережает импорт `config`)
 - `test_log_masking.py` (8) — `config.py::body`: тела сообщений в логе замаскированы
@@ -455,15 +489,16 @@ API) — цикл внутри `it` запрещён по той же причи
 
 ## JS-тесты
 
-`node --test`, **287 тестов в 62 сюитах**:
+`node --test`, **352 теста в 74 сюитах**:
 
-- `model.test.js` (206 в 51 сюитах) — фильтрация, сортировка, валюты, `cardTone`,
+- `model.test.js` (252 в 61 сюите) — фильтрация, сортировка, валюты, `cardTone`,
   наборы состояний отклика, возраст среза (`staleAge`), множество аккаунтов на вакансию
 - `resume.test.js` (45 в 2 сюитах) — жёсткий фильтр `matchesResume` и скоринг `resumeMatch`
 - `cover.test.js` (11 в 2 сюитах) — шаблоны сопроводительных, в том числе из профиля
-- `bridge.test.js` (7) — инжект из Python побеждает офлайн-фолбэк модуля
+- `bridge.test.js` (10) — инжект из Python побеждает офлайн-фолбэк модуля
 - `marks.test.js` (6 в 3 сюитах) — отметки, `pushServer`, ленивая загрузка описаний
-- `view.test.js` (12 в 3 сюитах) — подсказка бейджа: превью чата экранируется РОВНО один
+- `theme.test.js` (7) — единый контракт темы у ленты, дашборда и предотрисовки
+- `view.test.js` (21 в 4 сюитах) — подсказка бейджа: превью чата экранируется РОВНО один
   раз, метка профиля отклика (RFC-004); баннер «данные устарели» зажигается, гаснет и
   называет, куда смотреть
 

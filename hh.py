@@ -22,6 +22,11 @@ from collections.abc import Collection
 from enum import Enum
 from typing import Any
 
+from hrwork.application.collect import (
+    degraded_source,
+    prior_source_counts,
+    run_collect,
+)
 from hrwork.config import (
     ACCOUNT,
     COLLECT_MIN_RATIO,
@@ -29,16 +34,12 @@ from hrwork.config import (
     HH_DAILY_APPLY_CAP,
     RAW_FILE,
     SERVE_PORT,
-    SOURCES,
     log,
 )
 from hrwork.domain.account import HhAccount
-from hrwork.domain.dedup import dedup_cross_source
-from hrwork.infrastructure import storage
-from hrwork.infrastructure.net.proxy import load_proxies, mask_proxy
-from hrwork.infrastructure.sources import get_source
+from hrwork.infrastructure.net.proxy import load_proxies
 from hrwork.infrastructure.sources.hh import HHHtmlClient
-from hrwork.infrastructure.storage import JsonVacancyRepository, VacancyRepository
+from hrwork.infrastructure.storage import JsonVacancyRepository, VacancyRecord, VacancyRepository
 from hrwork.presentation.views.reporter import run_reports
 
 
@@ -47,21 +48,12 @@ def _degraded_source(by_src: Counter[str], prior_by_src: Counter[str],
     """Первый ВКЛЮЧЁННЫЙ источник, просевший ниже COLLECT_MIN_RATIO от прошлого среза (при
     заметном прошлом объёме >= COLLECT_SANITY_MIN) — признак блока/сбоя. Иначе None.
 
-    `active` — сегодняшний config.SOURCES. Источник, которого там больше НЕТ, гейт не смотрит:
-    его сегодняшний ноль — следствие нашего же решения, а не блока портала. Без этой проверки
-    выключение портала запирало бы запись кеша НАВСЕГДА: meta обновляется только из repo.save,
-    до которого гейт не допускает, поэтому каждый крон-прогон часами собирал бы всё заново
-    и выбрасывал результат, а данные стояли бы до ручного --force.
-
-    Источник, который в `active` ЕСТЬ, а данных не дал (протух токен, блок, сужение фильтров),
-    просадкой остаётся: ради этого случая гейт и существует."""
-    enabled = set(active)
-    for src, prev_n in prior_by_src.items():
-        if src not in enabled:
-            continue
-        if prev_n >= COLLECT_SANITY_MIN and by_src.get(src, 0) < prev_n * COLLECT_MIN_RATIO:
-            return src
-    return None
+    Логика переехала в `application/collect.py::degraded_source` (её зовёт сам сбор).
+    Обёртка осталась ради тестов и порогов ЭТОГО модуля: `.env` и фикстуры подменяют
+    `COLLECT_MIN_RATIO`/`COLLECT_SANITY_MIN` здесь, и значения обязаны читаться в момент
+    вызова, а не сниматься при импорте."""
+    return degraded_source(by_src, prior_by_src, active,
+                           min_ratio=COLLECT_MIN_RATIO, sanity_min=COLLECT_SANITY_MIN)
 
 
 def _prior_source_counts(repo: VacancyRepository) -> Counter[str]:
@@ -72,89 +64,21 @@ def _prior_source_counts(repo: VacancyRepository) -> Counter[str]:
 
     Ключа в meta нет (кеш от версии без него) -> фолбэк на post-dedup счётчики самого кеша,
     как было раньше. Они занижены на снятые дубли, поэтому порог мягче реального: первый
-    прогон после апдейта ложно НЕ блокирует, а правильную базу запишет по своим итогам."""
-    stored = storage.load_pre_dedup_counts()
-    if stored:
-        return Counter(stored)
-    log.info('В meta нет pre-dedup объёмов источников — гейт сравнивает с post-dedup кешем '
-             '(порог мягче заявленного); база запишется по итогам этого прогона.')
-    return Counter(r.vacancy.source for r in repo.load())
+    прогон после апдейта ложно НЕ блокирует, а правильную базу запишет по своим итогам.
+
+    Реализация — `application/collect.py::prior_source_counts`; обёртка оставлена как
+    совместимая точка входа (`repo.load()` даёт post-dedup фолбэк)."""
+    return prior_source_counts(repo.load())
 
 
-async def collect(force: bool = False) -> list[Any]:
-    repo = JsonVacancyRepository()
-    if storage.cache_valid(force):
-        return repo.load()
+async def collect(force: bool = False) -> list[VacancyRecord]:
+    """Собрать вакансии и вернуть сохранённый (или прошлый) срез.
 
-    proxy_rotator = load_proxies()
-    proxies: list[str] = []
-    if proxy_rotator.enabled:
-        proxies = proxy_rotator.next_batch(proxy_rotator.size)
-        log.info('Прокси загружены: {} (ротация по кругу, пример: {})',
-                 proxy_rotator.size, mask_proxy(proxies[0]))
-    else:
-        log.info('Прокси не используются (файл отсутствует или HH_DISABLE_PROXIES=1), используем прямое подключение.')
-
-    # Агрегатор: собираем все включённые порталы ПАРАЛЛЕЛЬНО через реестр Source.
-    # collect() не знает про конкретные классы — только про имена из config.SOURCES.
-    # Каждый источник отдаёт list[VacancyRecord] (ACL внутри адаптера).
-    async def _run_source(name: str) -> list[Any]:
-        src = get_source(name, proxies=proxies)
-        if src is None:
-            log.warning('Неизвестный источник: {} (нет в реестре) — пропуск', name)
-            return []
-        try:
-            got = await src.collect()
-        except Exception as e:
-            log.error('Источник {} упал: {} — пропуск', name, e)
-            return []
-        log.info('Источник {}: {} вакансий', name, len(got))
-        return got
-
-    results = await asyncio.gather(*(_run_source(s) for s in SOURCES))
-    seen: set[str] = set()      # merge + дедуп по id (id неймспейснуты по источнику)
-    items = []
-    for lst in results:
-        for rec in lst:
-            if rec.vacancy.id in seen:
-                continue
-            seen.add(rec.vacancy.id)
-            items.append(rec)
-
-    if not items:
-        log.error('Сбор не дал ни одной вакансии (блокировка/сеть?) — кеш не перезаписываем.')
-        return repo.load() if repo.exists() else []
-    by_src = Counter(r.vacancy.source for r in items)
-    # Санити-гейт: транзиентный блок источника на этапе 1 даёт резко меньший срез. Не затираем
-    # полный кеш деградированным (иначе теряем историю + ужимаем desc-кеш). --force обходит.
-    if not force and repo.exists():
-        prior_by_src = _prior_source_counts(repo)
-        for src, prev_n in prior_by_src.items():
-            if src not in SOURCES:                # выключен нами -> из гейта исключён, но виден
-                log.info('Источник {} выключен из SOURCES (в прошлом срезе {} вакансий) — '
-                         'санити-гейт его не проверяет, его записи уйдут из кеша.', src, prev_n)
-        bad = _degraded_source(by_src, prior_by_src, SOURCES)
-        if bad is not None:
-            log.error('Источник {}: {} << {} (< {:.0%}) — вероятен блок/сбой, кеш НЕ '
-                      'перезаписываю. Повтор при реальном спаде: --force.',
-                      bad, by_src.get(bad, 0), prior_by_src[bad], COLLECT_MIN_RATIO)
-            return repo.load()
-    # Кросс-портальный дедуп — СТРОГО ПОСЛЕ санити-гейта: гейт меряет здоровье ИСТОЧНИКА
-    # («портал отдал привычный объём?»), и подсовывать ему уже прореженные счётчики нельзя —
-    # схлопнутые копии выглядели бы как просадка таланто/getmatch и блокировали бы запись кеша.
-    items, dropped = dedup_cross_source(items, SOURCES)
-    if dropped:
-        log.info('Дедуп между порталами: снято {} копий ({}) — осталось {}',
-                 sum(dropped.values()),
-                 ', '.join(f'{k}: {v}' for k, v in dropped.most_common()), len(items))
-    log.success('Всего уникальных: {} вакансий  ({})', len(items),
-                ', '.join(f'{k}: {v}' for k, v in Counter(
-                    r.vacancy.source for r in items).items()))
-    # by_src — объёмы ДО дедупа: база сравнения для гейта следующего прогона (ключом
-    # cache_meta.json владеет storage/files.py::save_meta, оркестратор meta не пишет).
-    repo.save(items, pre_dedup_by_source=by_src)
-    log.info('Сырые данные: {}', RAW_FILE)
-    return items
+    Тонкая обёртка: оркестрация, мягкий санити-гейт и отчёт прогона —
+    `hrwork/application/collect.py::run_collect`. Возврат списка сохранён ради CLI
+    (`_do_collect`, `_do_all`) и существующих вызывающих."""
+    report = await run_collect(force)
+    return report.records
 
 
 async def enrich(only_empty: bool = False) -> None:

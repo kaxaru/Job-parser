@@ -27,7 +27,8 @@ from hrwork.infrastructure import storage
 from hrwork.infrastructure.net.http import RETRY_PATIENT, RetryPolicy, fetch_json_retry
 from hrwork.infrastructure.storage import VacancyRecord
 
-from .base import Source, check_list_complete, normalize_each, register_source
+from .base import Source, check_list_complete, register_source
+from .enrich import EnrichPlan, enrich_with_cache
 from .hh import BROWSER_UA
 
 
@@ -103,6 +104,11 @@ def _sig(it: dict[str, Any]) -> str:
     return it.get("updated_at") or it.get("created_at") or ""
 
 
+def _cache_key(it: dict[str, Any]) -> str:
+    """Ключ записи в общем кеше описаний; один и тот же в `vid=` и в `EnrichPlan`."""
+    return f"hirify_{it.get('id')}"
+
+
 def _normalize(it: dict[str, Any], full: dict[str, Any] | None = None, *,
                cached_desc: str | None = None, enriched_at: str | None = None) -> VacancyRecord:
     """Элемент hirify-API -> VacancyRecord (ACL: hirify JSON СРАЗУ в домен, без HH-схемы).
@@ -139,7 +145,7 @@ def _normalize(it: dict[str, Any], full: dict[str, Any] | None = None, *,
         at = storage.now_iso() if enriched else None    # реальная дозагрузка -> метка времени
     name = it.get("title", "")
     vac = build_vacancy(
-        vid=f"hirify_{it.get('id')}",           # неймспейс — не сталкивается с числовыми id HH
+        vid=_cache_key(it),                     # неймспейс — не сталкивается с числовыми id HH
         name=name,
         city=(regions[0].get("name_en") if regions else None) or REMOTE_CITY,
         city_id="",
@@ -220,58 +226,21 @@ class HirifySource(Source):
         # Этап 2: инкрементальный enrich. Описания из прошлого сбора берём из кеша (сеть не трогаем),
         # /slug тянем ТОЛЬКО для новых/изменившихся (по _sig), не более HIRIFY_ENRICH_MAX за прогон.
         # Так полное покрытие описаниями растёт день за днём без пере-скачивания неизменных.
-        cache = storage.load_desc_cache()               # схема записи — storage/files.py::load_desc_cache
-        reuse: list[tuple[dict[str, Any], dict[str, Any]]] = []   # (item, hit): sig совпал и не протух
-        todo:  list[dict[str, Any]] = []                          # новые/изменившиеся/протухшие — кандидаты на /slug
-        stale: dict[str, dict[str, Any]] = {}                     # та же версия, но описание протухло
-        for it in items:
-            vid, sig = f"hirify_{it.get('id')}", _sig(it)
-            hit = cache.get(vid)
-            if storage.cache_hit_usable(hit, sig):
-                reuse.append((it, hit))
-                continue
-            todo.append(it)
-            if storage.cache_hit_matches(hit, sig):
-                stale[vid] = hit
-        todo.sort(key=lambda it: it.get("created_at") or "", reverse=True)   # свежие — в приоритет
-        # Бюджет /slug — СНАЧАЛА тем, у кого описания нет вовсе. У протухших оно есть и
-        # переживает прогон (fallback ниже), а у никогда-не-обогащённых альтернатива — tldr,
-        # и раньше именно они не доходили до enrich никогда: экспирация съедала весь бюджет.
-        # Сортировка стабильная, поэтому порядок «свежие раньше» внутри групп сохраняется.
-        todo.sort(key=lambda it: f"hirify_{it.get('id')}" in stale)
-        to_enrich, tail = todo[:CFG.enrich_max], todo[CFG.enrich_max:]
-
-        esem = asyncio.Semaphore(CFG.enrich_conc)
-
-        async def _fetch_full(it: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
-            async with esem:
-                full = await self._get_one(it.get("slug", ""))
-            return it, full
-
-        def _from_cache(pair: tuple[dict[str, Any], dict[str, Any]]) -> VacancyRecord:
-            it, hit = pair
-            return _normalize(it, cached_desc=hit["description_html"], enriched_at=hit.get("at"))
-
-        def _from_full(pair: tuple[dict[str, Any], dict[str, Any] | None]) -> VacancyRecord:
-            return _normalize(pair[0], pair[1])
-
-        def _from_tail(it: dict[str, Any]) -> VacancyRecord:
-            hit = stale.get(f"hirify_{it.get('id')}")
-            if hit is None:
-                return _normalize(it)               # описания не было — tldr, доберём следующим прогоном
-            # Бюджет кончился, а описание в кеше есть: ПРОТУХШЕЕ ЛУЧШЕ tldr-шапки. Метку `at`
-            # переносим как есть — запись остаётся кандидатом на обновление, но уже скачанный
-            # текст больше не стирается (раньше хвост сверх бюджета откатывался на tldr).
-            return _normalize(it, cached_desc=hit["description_html"], enriched_at=hit.get("at"))
-
-        fetched = list(await asyncio.gather(*(_fetch_full(it) for it in to_enrich))) if to_enrich else []
-        # Нормализация — через normalize_each: кривая карточка портала не должна ронять
-        # источник целиком (иначе санити-гейт видит нулевой срез и морозит кеш всех порталов).
-        out = normalize_each(reuse, _from_cache, source="hirify")
-        enriched = normalize_each(fetched, _from_full, source="hirify")
-        out += enriched
-        kept_stale = sum(1 for it in tail if f"hirify_{it.get('id')}" in stale)
-        out += normalize_each(tail, _from_tail, source="hirify")
-        log.info("hirify: собрано {} (кеш {}, дозагружено {}, протухший кеш {}, tldr {})",
-                 len(out), len(reuse), len(enriched), kept_stale, len(tail) - kept_stale)
-        return out
+        plan = EnrichPlan(
+            source="hirify",
+            budget=CFG.enrich_max,
+            concurrency=CFG.enrich_conc,
+            cache_key=_cache_key,
+            sig=_sig,
+            freshness=lambda it: str(it.get("created_at") or ""),
+            missing=lambda full: not (full or {}).get("text"),
+        )
+        return await enrich_with_cache(
+            items,
+            plan=plan,
+            fetch=lambda it: self._get_one(it.get("slug", "")),
+            normalize_cached=lambda it, hit: _normalize(
+                it, cached_desc=hit["description_html"], enriched_at=hit.get("at")),
+            normalize_fetched=lambda it, full: _normalize(it, full),
+            normalize_plain=_normalize,
+        )

@@ -50,17 +50,21 @@ INFO туда попадали вопрос рекрутера, отправля
 
 ## Источники
 
-- `SOURCES` — **12 значений**: `hh,hirify,talanto,getmatch,arbeitnow,himalayas,web3,themuse,`
-  `jobicy,greenhouse,ashby,devitjobs`.
+- `SOURCES` — **16 значений**: `hh,hirify,talanto,getmatch,arbeitnow,himalayas,web3,`
+  `jobicy,greenhouse,ashby,devitjobs,habr,djinni,weworkremotely,lever,smartrecruiters`.
   Порядок задаёт победителя при кросс-портальном дедупе (`domain/dedup.py`): hh первый, потому
-  что с него работает автоотклик. Первые четыре — рынок РФ, остальные восемь — глобальный
-  (см. `docs/collect.md`). Неизвестное имя -> warning + пропуск, а не падение.
-  **Три последних стоят в конце намеренно:** поставить ATS первыми значило бы переписать
-  владельца у ~1900 уже собранных вакансий и сдвинуть все срезы по источникам разом, а
-  прирост охвата от порядка не зависит. Менять — отдельным решением и с замером.
+  что с него работает автоотклик. Первые четыре — рынок РФ; arbeitnow/himalayas/web3/jobicy/
+  devitjobs — глобальный; greenhouse/ashby/lever/smartrecruiters — ATS работодателей;
+  habr — снова РФ, djinni — русскоязычная/украинская IT-доска, weworkremotely — глобальная
+  remote-доска (см. `docs/collect.md`). Неизвестное имя -> warning + пропуск, а не падение.
+  **greenhouse/ashby/lever/smartrecruiters/devitjobs стоят после агрегаторов намеренно**,
+  а новые источники добавлены в самый конец: поставить ATS первыми значило бы переписать владельца у ~1900 уже
+  собранных вакансий и сдвинуть все срезы по источникам разом, а прирост охвата от порядка
+  не зависит. Менять — отдельным решением и с замером.
 - `PORTAL_SITES` — домен портала для подписи в карточке ленты (`hh` -> `hh.ru`, `web3` ->
-  `web3.career`, …), 12 записей, по одной на источник. У ATS общего сайта-витрины нет, поэтому
-  подпись — имя платформы (`greenhouse.io`, `ashbyhq.com`). Живёт в Python и инжектится в
+  `web3.career`, …), 16 записей, по одной на источник. У ATS общего сайта-витрины нет,
+  поэтому подпись — имя платформы (`greenhouse.io`, `ashbyhq.com`, `lever.co`,
+  `smartrecruiters.com`). Живёт в Python и инжектится в
   `feed-data.js` (`PORTAL_SITES_PY`) — **дублировать в JS нельзя**, так уже разъезжались
   константы. Источник без записи здесь получает своё имя как есть, а не чужую подпись.
 - `HIRIFY_PARAMS` — querystring фильтра hirify: skills + специализации, без ограничений
@@ -74,6 +78,10 @@ INFO туда попадали вопрос рекрутера, отправля
   (~740 активных вакансий), поэтому лимиты скромнее, а `enrich_max` с запасом перекрывает
   весь объём за один прогон: сбор обязательно двухфазный, грейд и полное описание есть
   только в карточке.
+- `GETMATCH_DOH_URL = https://1.1.1.1/dns-query` — DoH-резолв для getmatch.ru. 29.11.2026
+  системный DNS перестал отвечать на этот домен, и источник отдавал «первая страница пуста»;
+  через DoH API отвечает 200. Адрес задан IP-литералом, чтобы bootstrap не зависел от того
+  же сломанного резолвера. Пустая строка -> обычный системный DNS.
 - `ARBEITNOW_MAX_PAGES = 120`, `ARBEITNOW_PAGE_CONCURRENCY = 6` — обход arbeitnow (реально
   ~41 страница по 100). Обход рвётся на первой ЧЕСТНО пустой странице: пустая перепроверяется
   трижды с паузами 2/4/8 с, потому что под троттлингом портал отдаёт HTTP 200 с пустым
@@ -88,30 +96,48 @@ INFO туда попадали вопрос рекрутера, отправля
   выжившие ~37 %. Конкурентность **снижена с 12 до 6** плюс пауза между пачками: портал
   уходил в троттлинг примерно на 1900-м запросе подряд и начинал отдавать пустые страницы,
   неотличимые от конца выдачи, — обход обрывался на 40 % и отчитывался как успешный.
-- `THEMUSE_MAX_PAGES = 99`, `THEMUSE_PAGE_CONCURRENCY = 6`, `THEMUSE_MAX_AGE_DAYS = 60`,
-  `THEMUSE_QUERIES` (9 комбинаций) — themuse.com. 99 — **жёсткий потолок портала**, а не наш
-  выбор: страница 100 отдаёт HTTP 400, и в коде он продублирован `themuse.py::PAGE_CEILING`
-  (берётся `min` из двух, поднять env-ручкой выше нельзя). Поэтому охват набирается
-  комбинациями `category × level`, каждая до 1980 записей. `THEMUSE_MAX_AGE_DAYS` — граница
-  гост-вакансии в домене (`freshness.GHOST_DAYS`): сортировки по дате у API нет, свежесть
-  режется на нашей стороне.
 - `JOBICY_COUNT = 100`, `JOBICY_REQUEST_CONCURRENCY = 4`, `JOBICY_INDUSTRIES` (11 значений) —
   jobicy.com. Пагинации у API нет вовсе, есть только `count` с потолком 100, поэтому охват
   набирается перебором индустрий. **Пустая строка в списке — не опечатка**: это запрос без
   фильтра, общая свежая выдача, которая даёт то, что не попало ни в одну индустрию.
-- `GREENHOUSE_BOARDS` (32 слага), `ASHBY_BOARDS` (21 слаг), `ATS_BOARD_CONCURRENCY = 6`,
+- `GREENHOUSE_BOARDS` (32 слага), `ASHBY_BOARDS` (21 слаг), `LEVER_BOARDS` (12 слагов),
+  `SMARTRECRUITERS_BOARDS` (4 идентификатора), `ATS_BOARD_CONCURRENCY = 6`,
   `ATS_DEAD_BOARDS_WARN = 0.3` — борды работодателей. **Реестр задаёт охват**: API для
   перечисления компаний у платформ нет, борд доступен только по слагу. Из 74 проверенных
-  слагов ответили 53. Список протухает молча, когда компания переезжает между ATS, поэтому
-  доля молчащих бордов сравнивается с порогом: ниже — INFO с перечнем, выше — WARNING.
+  слагов greenhouse/ashby ответили 53. Список протухает молча, когда компания переезжает
+  между ATS, поэтому доля молчащих бордов сравнивается с порогом: ниже — INFO с перечнем,
+  выше — WARNING.
+- `SMARTRECRUITERS_PAGE_SIZE = 100` — максимум страницы API; `SMARTRECRUITERS_MAX_PAGES = 100`
+  — страховка от бесконечного offset (10 000 вакансий); `SMARTRECRUITERS_ENRICH_MAX = 300`
+  — карточек с описанием за прогон; `SMARTRECRUITERS_DETAIL_BATCH = 8`,
+  `SMARTRECRUITERS_ENRICH_SECONDS = 60` — размер пачки и потолок фазы описаний;
+  `SMARTRECRUITERS_DETAIL_CONCURRENCY = 6`, `SMARTRECRUITERS_DETAIL_MAX_TIME = 10`
+  — одновременные запросы деталей и их таймаут
+  (общий `ATS_MAX_TIME = 120` — для списка борда, не для одной карточки). Упор в
+  `MAX_PAGES` или сбой страницы помечает весь борд неполным, а не отдаёт частичный срез.
 - `DEVITJOBS_URL` — эндпоинт devitjobs.uk. Пагинации нет, весь срез приходит одним запросом
   (2058 записей). Описания в нём нет вовсе — детект стека идёт по `technologies`.
 - `DEVITJOBS_MAX_TIME = 90` — свой таймаут этого единственного запроса (~4 МБ) вместо
   `CURL_MAX_TIME`: с 25 с он падал на пике этапа 1 сбора. Ретраи и бэкофф — в адаптере.
-- `GLOBAL_SOURCES_IT_ONLY = 1` — отсев не-IT на входе **восьми** не-РФ источников:
-  arbeitnow, himalayas, web3, themuse, jobicy, greenhouse, ashby, devitjobs (это общие
-  job-борды: 66 % и 63 % не-IT; борд работодателя — 43 %, там продажи и саппорт лежат
-  рядом с разработкой). `0` — забирать всё, включая ритейл и логистику.
+- `HABR_API_URL`, `HABR_PAGE_SIZE = 50`, `HABR_PAGE_CONCURRENCY = 6`,
+  `HABR_ENRICH_CONCURRENCY = 6`, `HABR_ENRICH_MAX = 600`, `HABR_MAX_TIME = 40` — Хабр Карьера.
+  `per_page` больше 50 API игнорирует (проверено 29.11.2026), поэтому 50 — не «скромный», а
+  реальный потолок. Вторая фаза тянет JSON-LD карточки (~80 КБ) и кешируется по `_sig`, как у
+  hirify/talanto.
+- `DJINNI_RSS_URL = https://djinni.co/jobs/rss/` — одна RSS-лента Djinni (последние 100).
+  Формата работы/вилки/грейда в RSS нет; грейд берётся из тайтла, `schedule` — по явным
+  фразам описания.
+- `WEWORKREMOTELY_FEEDS` — RSS-категории WWR через `,` (по умолчанию full-stack, devops,
+  front-end, back-end, programming). **Пустое значение -> дефолт**, а не выключение источника:
+  иначе раскомментированная строка `.env.example` молча обнуляла бы сбор. Один фид = последние
+  100-265 вакансий категории, общего среза у RSS нет; дубли между фидами снимаются по `guid`.
+  `WEWORKREMOTELY_CONCURRENCY = 4`, `WEWORKREMOTELY_MAX_TIME = 60` — полный full-stack-фид
+  весит ~2.5 МБ, на общих 25 с не всегда укладывается.
+- `GLOBAL_SOURCES_IT_ONLY = 1` — отсев не-IT на входе **одиннадцати** не-РФ источников:
+  arbeitnow, himalayas, web3, jobicy, greenhouse, ashby, devitjobs, djinni, weworkremotely,
+  lever, smartrecruiters
+  (это общие job-борды: 66 % и 63 % не-IT; борд работодателя — 43 %, там продажи и саппорт
+  лежат рядом с разработкой). `0` — забирать всё, включая ритейл и логистику.
 - **`WEB3_TOKEN`** — токен web3.career (бесплатный, по email на `web3.career/web3-jobs-api`).
   Пусто -> источник пропускается, сбор не падает. **Секрет: только в `.env`.**
 - `WEB3_TAGS` — список тегов для перебора (у API нет пагинации, охват набирается тегами).
@@ -133,6 +159,9 @@ INFO туда попадали вопрос рекрутера, отправля
 - `CURL_MAX_TIME = 25` — таймаут одного HTTP-запроса
 - `HTTP_BACKEND = curl` — либо `httpx` (пул keep-alive, экспериментальный)
 - `CONCURRENCY = 5` (`HH_CONCURRENCY`) · `PAGE_DELAY = 0.25` · `HH_ENRICH_BATCH_MULT = 4`
+  · `HH_ENRICH_STOP_AFTER_EMPTY = 50` — предохранитель enrich: после 50 карточек подряд
+  без описания прогон прекращает дозагрузку и пишет ERROR (0 отключает). Без него протухшая
+  сессия стоила 45 минут: 20k карточек × 5 ретраев, а кеш сохранялся без описаний.
 - `HIRIFY_PAGE_CONCURRENCY = 10` · `HIRIFY_ENRICH_CONCURRENCY = 8`
 - `TALANTO_PAGE_CONCURRENCY = 8` · `TALANTO_ENRICH_CONCURRENCY = 8`
 - `PER_PAGE = 100` · `MAX_PAGES = 20` -> потолок 2000 вакансий на город
@@ -416,10 +445,16 @@ LLM черновит ответ на поле анкеты **только из �
 `HIRIFY_ENRICH_CONCURRENCY`, `TALANTO_PARAMS`, `TALANTO_ENRICH_MAX`,
 `TALANTO_PAGE_CONCURRENCY`, `TALANTO_ENRICH_CONCURRENCY`, `GETMATCH_PAGE_SIZE`,
 `GETMATCH_PAGE_CONCURRENCY`, `GETMATCH_ENRICH_CONCURRENCY`, `GETMATCH_ENRICH_MAX`,
-`ARBEITNOW_MAX_PAGES`, `ARBEITNOW_PAGE_CONCURRENCY`, `HIMALAYAS_MAX_PAGES`,
+`GETMATCH_DOH_URL`, `ARBEITNOW_MAX_PAGES`, `ARBEITNOW_PAGE_CONCURRENCY`, `HIMALAYAS_MAX_PAGES`,
 `HIMALAYAS_PAGE_CONCURRENCY`, `HIMALAYAS_BATCH_PAUSE`, `WEB3_TAGS`, `WEB3_TAG_CONCURRENCY`,
-`THEMUSE_MAX_PAGES`, `THEMUSE_PAGE_CONCURRENCY`, `THEMUSE_MAX_AGE_DAYS`, `THEMUSE_QUERIES`,
-`JOBICY_COUNT`, `JOBICY_INDUSTRIES`, `JOBICY_REQUEST_CONCURRENCY`, `GLOBAL_SOURCES_IT_ONLY`.
+`JOBICY_COUNT`, `JOBICY_INDUSTRIES`, `JOBICY_REQUEST_CONCURRENCY`, `GLOBAL_SOURCES_IT_ONLY`,
+`HABR_API_URL`, `HABR_PAGE_SIZE`, `HABR_PAGE_CONCURRENCY`, `HABR_ENRICH_CONCURRENCY`,
+`HABR_ENRICH_MAX`, `HABR_MAX_TIME`, `DJINNI_RSS_URL`, `WEWORKREMOTELY_FEEDS`,
+`WEWORKREMOTELY_CONCURRENCY`, `WEWORKREMOTELY_MAX_TIME`, `GREENHOUSE_BOARDS`, `ASHBY_BOARDS`,
+`LEVER_BOARDS`, `SMARTRECRUITERS_BOARDS`, `SMARTRECRUITERS_PAGE_SIZE`,
+`SMARTRECRUITERS_MAX_PAGES`, `SMARTRECRUITERS_ENRICH_MAX`,
+`SMARTRECRUITERS_DETAIL_BATCH`, `SMARTRECRUITERS_ENRICH_SECONDS`,
+`SMARTRECRUITERS_DETAIL_CONCURRENCY`, `SMARTRECRUITERS_DETAIL_MAX_TIME`.
 
 **Поведение:** `DESC_CACHE_MAX_AGE_DAYS`, `COLLECT_MIN_RATIO`, `COLLECT_SANITY_MIN`,
 `CURL_MAX_TIME`, `HTTP_BACKEND`, `HH_ENRICH_BATCH_MULT`, `HH_CONCURRENCY`, `CACHE_TTL_HOURS`,
@@ -448,4 +483,5 @@ CACHE_TTL_HOURS=20 python -c "from hrwork.config import CACHE_TTL_HOURS; print(C
 ```
 
 Ожидаемо: `24 ['hh', 'hirify', 'talanto', 'getmatch', 'arbeitnow', 'himalayas', 'web3',
-'themuse', 'jobicy']`, затем `20`.
+'jobicy', 'greenhouse', 'ashby', 'devitjobs', 'habr', 'djinni', 'weworkremotely',
+'lever', 'smartrecruiters']`, затем `20`.

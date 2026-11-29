@@ -116,19 +116,21 @@ def body(text: object, keep: int = 0) -> str:
 
 # ─── API / collection settings ────────────────────────────────────────────────
 
-# Мульти-портальный агрегатор: какие источники собираем (реестр в data/sources.py).
+# Мульти-портальный агрегатор: какие источники собираем (реестр в
+# `hrwork/infrastructure/sources/base.py::_REGISTRY`).
 # Порядок задаёт владельца id при дедупе (первое вхождение). hh — основной (с автооткликом),
 # hirify — доп. портал (JSON-API, только просмотр/аналитика).
-# greenhouse/ashby/devitjobs стоят В КОНЦЕ намеренно. Ключ кросс-портальной дедупликации —
-# пара (работодатель, тайтл), и порядок решает, чья карточка победит. Поставить ATS первыми
-# заманчиво (ссылка вела бы на борд самого работодателя, а не на агрегатор), но это
-# переписало бы владельца у ~1900 уже собранных вакансий и сдвинуло бы все срезы по
-# источникам разом. Прирост охвата от порядка НЕ зависит: новые записи всё равно наши,
+# greenhouse/ashby/lever/smartrecruiters/devitjobs стоят ПОСЛЕ агрегаторов намеренно. Ключ кросс-портальной
+# дедупликации — пара (работодатель, тайтл), и порядок решает, чья карточка победит.
+# Поставить ATS первыми заманчиво (ссылка вела бы на борд самого работодателя, а не на агрегатор),
+# но это переписало бы владельца у ~1900 уже собранных вакансий и сдвинуло бы все срезы по
+# источникам разом. Новые источники (habr/djinni/weworkremotely, затем ATS
+# lever/smartrecruiters) добавлены в САМЫЙ КОНЕЦ по той же причине. Прирост охвата от порядка НЕ зависит: новые записи всё равно наши,
 # спорные — остаются за старыми источниками. Менять порядок — отдельным решением и с замером.
 SOURCES = [s.strip() for s in os.getenv(
     'SOURCES',
-    'hh,hirify,talanto,getmatch,arbeitnow,himalayas,web3,themuse,jobicy,'
-    'greenhouse,ashby,devitjobs',
+    'hh,hirify,talanto,getmatch,arbeitnow,himalayas,web3,jobicy,'
+    'greenhouse,ashby,devitjobs,habr,djinni,weworkremotely,lever,smartrecruiters',
 ).split(',') if s.strip()]
 # Домен портала для подписи в карточке ленты. Живёт в Python и инжектится в feed-data.js
 # (PORTAL_SITES_PY) — дублировать в JS нельзя, так уже разъезжались константы. Источник
@@ -141,13 +143,17 @@ PORTAL_SITES = {
     'arbeitnow': 'arbeitnow.com',
     'himalayas': 'himalayas.app',
     'web3':      'web3.career',
-    'themuse':   'themuse.com',
     'jobicy':    'jobicy.com',
     # ATS отдают борд КАЖДОГО работодателя отдельно, общего сайта-витрины у источника нет.
     # Подпись — имя платформы: она честно отвечает на вопрос «откуда это у нас».
     'greenhouse': 'greenhouse.io',
     'ashby':      'ashbyhq.com',
     'devitjobs':  'devitjobs.uk',
+    'habr':       'career.habr.com',
+    'djinni':    'djinni.co',
+    'weworkremotely': 'weworkremotely.com',
+    'lever':     'lever.co',
+    'smartrecruiters': 'smartrecruiters.com',
 }
 # Фильтр hirify (querystring API). Широкий: интересующие skills+специализации, БЕЗ
 # ограничений по грейду/формату/английскому/типу удалёнки (все значения). ~18k вакансий.
@@ -189,6 +195,11 @@ GETMATCH_PAGE_SIZE = int(os.getenv('GETMATCH_PAGE_SIZE', '100'))              # 
 GETMATCH_PAGE_CONCURRENCY = int(os.getenv('GETMATCH_PAGE_CONCURRENCY', '4'))  # параллельных страниц
 GETMATCH_ENRICH_CONCURRENCY = int(os.getenv('GETMATCH_ENRICH_CONCURRENCY', '4'))  # параллельных /offers/{id}
 GETMATCH_ENRICH_MAX = int(os.getenv('GETMATCH_ENRICH_MAX', '900'))            # карточек за прогон
+# 29.11.2026: локальный DNS-резолвер (192.168.1.1) перестал отвечать на getmatch.ru, и
+# сбор портала отдавал «первая страница пуста». Запросы идут через DoH (`curl --doh-url`):
+# адрес — IP-литерал Cloudflare, чтобы bootstrap не зависел от того же сломанного резолвера.
+# Пустая строка выключает DoH и возвращает обычный системный DNS.
+GETMATCH_DOH_URL = os.getenv('GETMATCH_DOH_URL', 'https://1.1.1.1/dns-query').strip()
 # arbeitnow.com — глобальный/европейский JSON-API. Однофазный: описание приходит в списке,
 # поэтому enrich-лимитов нет. Замер 07.08.2026: 41 страница × 100 ≈ 4100 вакансий; max_pages
 # с запасом, обход всё равно останавливается на первой пустой странице.
@@ -241,31 +252,13 @@ JOBICY_INDUSTRIES = [i.strip() for i in os.getenv('JOBICY_INDUSTRIES', ','.join(
     '', 'engineering', 'dev', 'data-science', 'devops-sysadmin', 'business',
     'product', 'design', 'technical-support', 'management', 'finance-legal',
 ))).split(',') if i.strip() or i == '']
-# themuse.com — самый крупный из глобальных (407k в общей выдаче), ключ не нужен.
-# ПОТОЛОК 99 страниц по 20 на запрос (страница 100 -> HTTP 400), поэтому охват набирается
-# КОМБИНАЦИЯМИ category × level: каждая до 1980 записей. Серверные фильтры сужают сильно
-# (SE 100 877, SE+Entry 30 348), но глубже 1980 по одной комбинации не достать.
-# Сортировки по дате у API НЕТ — свежесть режется на нашей стороне, см. THEMUSE_MAX_AGE_DAYS.
-THEMUSE_MAX_PAGES = int(os.getenv('THEMUSE_MAX_PAGES', '99'))        # жёсткий потолок портала
-THEMUSE_PAGE_CONCURRENCY = int(os.getenv('THEMUSE_PAGE_CONCURRENCY', '6'))
-# Порог свежести: 60 дн = граница гост-вакансии в домене (freshness.GHOST_DAYS). Старше —
-# отклик всё равно бессмыслен, а в выдаче портала попадаются публикации годичной давности.
-THEMUSE_MAX_AGE_DAYS = int(os.getenv('THEMUSE_MAX_AGE_DAYS', '60'))
-# Комбинации фильтров. Уровни выше senior не берём — они всё равно в блеклисте отбора.
-THEMUSE_QUERIES = [q.strip() for q in os.getenv('THEMUSE_QUERIES', ';'.join((
-    'category=Software%20Engineering&level=Entry%20Level',
-    'category=Software%20Engineering&level=Mid%20Level',
-    'category=Data%20and%20Analytics&level=Entry%20Level',
-    'category=Data%20and%20Analytics&level=Mid%20Level',
-    'category=Data%20Science&level=Entry%20Level',
-    'category=Data%20Science&level=Mid%20Level',
-    'category=IT&level=Entry%20Level',
-    'category=IT&level=Mid%20Level',
-    'location=Flexible%20%2F%20Remote',
-))).split(';') if q.strip()]
 HH_ENRICH_BATCH_MULT = int(os.getenv('HH_ENRICH_BATCH_MULT', '4'))          # batch = CONCURRENCY * MULT
+# 29.11.2026: сессия протухла -> карточка отдаёт DDoS-Guard без описания. Без предохранителя
+# 20k карточек × 5 попыток = ~45 минут впустую. После N подряд пустых ответов enrich
+# останавливается с ERROR, уже собранные описания сохраняются. 0 отключает предохранитель.
+HH_ENRICH_STOP_AFTER_EMPTY = int(os.getenv('HH_ENRICH_STOP_AFTER_EMPTY', '50'))
 
-# ─── ATS работодателей (greenhouse, ashby) ────────────────────────────────────
+# ─── ATS работодателей (greenhouse, ashby, lever, smartrecruiters) ──────────
 # Не агрегаторы, а борды КОНКРЕТНЫХ компаний: один запрос = один работодатель. Отсюда
 # главное отличие от всех остальных источников — охват задаёт РЕЕСТР НИЖЕ, а не портал.
 # Замер 13.08.2026 по этим спискам: greenhouse 6393 вакансии с 32 бордов, ashby 2440 с 21.
@@ -287,6 +280,42 @@ ASHBY_BOARDS = [b.strip() for b in os.getenv('ASHBY_BOARDS', ','.join((
     'replit', 'baseten', 'supabase', 'sardine', 'watershed', 'linear', 'modal', 'hex',
     'warp', 'posthog', 'railway', 'browserbase', 'neon',
 ))).split(',') if b.strip()]
+# Lever — третий ATS. Слаги проверены живыми 29.11.2026: все ответили 200. Реестр, как и
+# остальные ATS-списки, ведётся руками: перечислить компании API не умеет.
+LEVER_BOARDS = [b.strip() for b in os.getenv('LEVER_BOARDS', ','.join((
+    'palantir', 'zoox', 'toptal', 'policyme', 'payjoy', 'mainspringenergy', 'protolabs',
+    'kpler', 'jobgether', 'braviantholdings', 'agicap', 'deleteme',
+))).split(',') if b.strip()]
+# SmartRecruiters — четвёртый ATS, но с пагинацией внутри борда. Идентификаторы
+# чувствительны к регистру (`ServiceNow`, не `servicenow`), поэтому список хранится как есть.
+# Проверены живыми 29.11.2026: ServiceNow 968, NielsenIQ 409, Mirantis 106,
+# SmartRecruiters 1.
+SMARTRECRUITERS_BOARDS = [b.strip() for b in os.getenv('SMARTRECRUITERS_BOARDS', ','.join((
+    'ServiceNow', 'NielsenIQ', 'Mirantis', 'SmartRecruiters',
+))).split(',') if b.strip()]
+SMARTRECRUITERS_PAGE_SIZE = int(os.getenv('SMARTRECRUITERS_PAGE_SIZE', '100'))  # максимум API
+# Описания — отдельный запрос на карточку. Потолок 300: 1.5k деталей за прогон
+# раздувают время и риск троттлинга, а карточка без описания остаётся пригодной
+# (enriched=False). Упор в лимит виден в логе, а не маскируется.
+SMARTRECRUITERS_ENRICH_MAX = int(os.getenv('SMARTRECRUITERS_ENRICH_MAX', '300'))
+# Детали запускаются пачками, а не все 300 сразу: портал троттлит после серии запросов,
+# и зависшая пачка не должна держать весь сбор. 60 с — потолок фазы описаний; остальные
+# карточки остаются с enriched=False и видны в WARNING.
+SMARTRECRUITERS_DETAIL_BATCH = int(os.getenv('SMARTRECRUITERS_DETAIL_BATCH', '8'))
+SMARTRECRUITERS_ENRICH_SECONDS = int(
+    os.getenv('SMARTRECRUITERS_ENRICH_SECONDS', '60'))
+# Свой таймаут детали: общий ATS_MAX_TIME=120 с рассчитан на мегабайтный список борда,
+# а зависший запрос одной карточки не должен держать слот 30 секунд (три попытки по 10 с).
+SMARTRECRUITERS_DETAIL_MAX_TIME = int(
+    os.getenv('SMARTRECRUITERS_DETAIL_MAX_TIME', '10'))
+# Страховка от бесконечного обхода, если портал начнёт игнорировать offset. 100 страниц =
+# 10 000 вакансий; у ServiceNow 968, то есть 10 страниц. Упор в лимит — WARNING и борд
+# считается неполным, а не «собрали что успели».
+SMARTRECRUITERS_MAX_PAGES = int(os.getenv('SMARTRECRUITERS_MAX_PAGES', '100'))
+# Детали карточки (описание) — отдельный запрос на вакансию. 6 одновременно: как у бордов;
+# больше — риск троттлинга, меньше — сбор 300 карточек растянется.
+SMARTRECRUITERS_DETAIL_CONCURRENCY = int(
+    os.getenv('SMARTRECRUITERS_DETAIL_CONCURRENCY', '6'))
 ATS_BOARD_CONCURRENCY = int(os.getenv('ATS_BOARD_CONCURRENCY', '6'))   # бордов параллельно
 # Таймаут запроса к борду — СВОЙ, много больше общего CURL_MAX_TIME = 25 с. Борд отдаётся
 # ОДНИМ ответом на всю компанию, и у крупных это мегабайты: databricks 807 вакансий вместе
@@ -307,6 +336,39 @@ DEVITJOBS_URL = os.getenv('DEVITJOBS_URL', 'https://devitjobs.uk/api/jobsLight')
 # Свой таймаут вместо CURL_MAX_TIME (25 с): ответ ~4 МБ, в простое идёт 4-5 с, но запрос
 # стартует на пике веерного этапа 1 сбора и с 25 с падал (06-10.09.2026), см. devitjobs.py.
 DEVITJOBS_MAX_TIME = int(os.getenv('DEVITJOBS_MAX_TIME', '90'))              # сек на запрос
+
+# ─── Хабр Карьера, Djinni, We Work Remotely ───────────────────────────────────
+# career.habr.com — публичный frontend-JSON-API без ключа (29.11.2026: 1901 активная
+# вакансия, из них 1693 отдаются постранично; `totalResults` считает и архив). Страница
+# отдаёт НЕ больше 50 записей даже при per_page=100 — поэтому 50, а не 100. Грейд, навыки
+# и вилка приходят структурой; полное описание — только в JSON-LD карточки, поэтому
+# вторая фаза с инкрементальным кешем, как у hirify/talanto.
+HABR_API_URL = os.getenv('HABR_API_URL', 'https://career.habr.com/api/frontend/vacancies')
+HABR_PAGE_SIZE = int(os.getenv('HABR_PAGE_SIZE', '50'))            # потолок API: per_page>50 игнорируется
+HABR_PAGE_CONCURRENCY = int(os.getenv('HABR_PAGE_CONCURRENCY', '6'))
+HABR_ENRICH_CONCURRENCY = int(os.getenv('HABR_ENRICH_CONCURRENCY', '6'))
+HABR_ENRICH_MAX = int(os.getenv('HABR_ENRICH_MAX', '600'))          # карточек за прогон
+HABR_MAX_TIME = int(os.getenv('HABR_MAX_TIME', '40'))               # карточка ~80 КБ, 25 с тесно
+# djinni.co — RSS IT-доски (100 последних). Формата работы, вилки и грейда в ленте RSS нет:
+# описание приходит полным HTML, поэтому одна фаза. it_only отсеивает медиабайеров и HR.
+DJINNI_RSS_URL = os.getenv('DJINNI_RSS_URL', 'https://djinni.co/jobs/rss/')
+# weworkremotely.com — RSS по категориям. Один фид = последние 100-265 вакансий категории
+# (общего среза у RSS нет), поэтому категории перечислены явно. Дубли между фидами
+# (full-stack пересекается с programming) снимаются по guid.
+_WEWORKREMOTELY_DEFAULT_FEEDS = (
+    'https://weworkremotely.com/categories/remote-full-stack-programming-jobs.rss',
+    'https://weworkremotely.com/categories/remote-devops-sysadmin-jobs.rss',
+    'https://weworkremotely.com/categories/remote-front-end-programming-jobs.rss',
+    'https://weworkremotely.com/categories/remote-back-end-programming-jobs.rss',
+    'https://weworkremotely.com/categories/remote-programming-jobs.rss',
+)
+# Пустое значение -> дефолт: раскомментированная строка `.env.example` не должна молча
+# выключать источник (тот же класс дефекта, что «список из семи порталов против девяти»).
+WEWORKREMOTELY_FEEDS = [
+    u.strip() for u in os.getenv('WEWORKREMOTELY_FEEDS', '').split(',') if u.strip()
+] or list(_WEWORKREMOTELY_DEFAULT_FEEDS)
+WEWORKREMOTELY_CONCURRENCY = int(os.getenv('WEWORKREMOTELY_CONCURRENCY', '4'))
+WEWORKREMOTELY_MAX_TIME = int(os.getenv('WEWORKREMOTELY_MAX_TIME', '60'))  # фид до ~2.5 МБ
 
 # ─── Нормализация зарплат ─────────────────────────────────────────────────────
 NET_FROM_GROSS = 0.87            # net = gross − 13% НДФЛ

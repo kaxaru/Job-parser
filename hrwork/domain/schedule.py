@@ -98,6 +98,29 @@ class Schedule(Enum):
         return _ASHBY.get(str(raw or "").strip(), cls.OFFICE)
 
     @classmethod
+    def from_lever(cls, raw: str | None) -> "Schedule":
+        """`workplaceType` lever (remote/hybrid/on-site/unspecified) -> формат.
+
+        Строгий контракт, как у `from_ashby`: поле одно, набор меток конечен, неизвестное
+        значение — это офис, а не «не сказано». Регистр нормализуется: Lever отдаёт метки
+        в нижнем регистре, но внешний пробел/капс — шум доставки, а не дрейф схемы.
+        """
+        return _LEVER.get(str(raw or "").strip().lower(), cls.OFFICE)
+
+    @classmethod
+    def from_smartrecruiters(cls, *, remote: bool, hybrid: bool) -> "Schedule":
+        """Флаги `location.remote`/`location.hybrid` SmartRecruiters -> формат.
+
+        Гибрид проверяется ПЕРВЫМ: портал может выставить оба флага, а гибрид требует
+        присутствия в офисе, и записывать его в чистую удалёнку нельзя. Отдельной
+        строки-метки у портала нет, поэтому адаптер передаёт два bool, а не парсит
+        строку; семантика остаётся в домене.
+        """
+        if hybrid:
+            return cls.HYBRID
+        return cls.REMOTE if remote else cls.OFFICE
+
+    @classmethod
     def from_devitjobs(cls, raw: str | None) -> "Schedule":
         """`workplace` devitjobs (remote/hybrid/office) -> формат. Незнакомое -> OFFICE.
 
@@ -133,6 +156,16 @@ _ASHBY: dict[str, Schedule] = {
     "Remote": Schedule.REMOTE,
     "Hybrid": Schedule.HYBRID,
     "OnSite": Schedule.OFFICE,
+}
+
+# Метки lever -> VO. Портал отдаёт нижний регистр (`remote`, `hybrid`, `on-site`,
+# `unspecified`); неизвестное значение ведёт себя как офис — см. `from_lever`.
+_LEVER: dict[str, Schedule] = {
+    "remote": Schedule.REMOTE,
+    "hybrid": Schedule.HYBRID,
+    "on-site": Schedule.OFFICE,
+    "onsite": Schedule.OFFICE,
+    "unspecified": Schedule.OFFICE,
 }
 
 # Метки devitjobs -> VO. Портал отдаёт их в нижнем регистре (см. `Schedule.from_devitjobs`).

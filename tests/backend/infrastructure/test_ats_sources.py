@@ -19,9 +19,25 @@ from hrwork.domain.experience import Experience
 from hrwork.domain.models import REMOTE_CITY
 from hrwork.domain.schedule import Schedule
 from hrwork.infrastructure.sources import ashby, greenhouse
-from hrwork.infrastructure.sources.ats import pretty_company
+from hrwork.infrastructure.sources.ats import bare_list, pretty_company
 
 pytestmark = pytest.mark.usefixtures("apply_defaults")
+
+
+def test_bare_list_accepts_a_top_level_array():
+    cards = [{"id": "one"}, {"id": "two"}]
+    assert bare_list(cards) == cards
+
+
+@pytest.mark.parametrize("payload", [
+    {"jobs": []},                 # схема Greenhouse/Ashby, не Lever
+    None,
+    "not a list",
+    [{"id": "one"}, "broken"],    # element schema drift
+])
+def test_bare_list_rejects_anything_else_as_schema_drift(payload):
+    with pytest.raises(TypeError):
+        bare_list(payload)
 
 
 def _gh(**kw):

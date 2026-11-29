@@ -17,7 +17,7 @@ Greenhouse и Ashby устроены одинаково и не похожи н�
    срезе не перезаписывает кеш.
 """
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from hrwork.config import (
@@ -46,6 +46,22 @@ def board_jobs(payload: Any) -> list[dict[str, Any]]:
     return list((payload or {}).get("jobs") or [])
 
 
+def bare_list(payload: Any) -> list[dict[str, Any]]:
+    """Ответ борда ATS, который отдаёт ГОЛЫЙ массив (Lever), -> список карточек.
+
+    Не `board_jobs`: у Lever верхний уровень — массив, а не объект с `jobs`. Второй
+    извлекатель в `ats.py`, а не в адаптере, чтобы схема ответа и её проверка не
+    расползались по копиям. Не-массив или элемент не-объект — это дрейф схемы, а не
+    пустой борд: `fetch_board` превратит исключение в `None`, и мёртвый борд будет
+    виден в счётчике.
+    """
+    if not isinstance(payload, list):
+        raise TypeError("ожидался JSON-массив карточек борда")
+    if not all(isinstance(item, dict) for item in payload):
+        raise TypeError("элемент массива борда не является объектом")
+    return payload
+
+
 async def fetch_board(url: str, extract: Callable[[Any], list[dict[str, Any]]],
                       *, source: str, board: str) -> list[dict[str, Any]] | None:
     """Один борд -> список карточек, либо None если борд не ответил.
@@ -72,19 +88,30 @@ async def fetch_board(url: str, extract: Callable[[Any], list[dict[str, Any]]],
         return None            # ответ пришёл, но это не наша схема — ретрай не поможет
 
 
-async def collect_boards(boards: list[str], url_for: Callable[[str], str],
-                         extract: Callable[[Any], list[dict[str, Any]]],
-                         *, source: str) -> dict[str, list[dict[str, Any]]]:
-    """Реестр слагов -> {слаг: карточки} только по ОТВЕТИВШИМ бордам.
+BoardFetcher = Callable[[str], Awaitable[list[dict[str, Any]] | None]]
 
-    Молчащие считаются и попадают в лог: ниже порога `ATS_DEAD_BOARDS_WARN` — INFO,
-    выше — WARNING с перечнем. Пустой результат наверх уходит как `{}`.
+
+async def collect_boards_fetch(boards: list[str], fetch: BoardFetcher, *,
+                               source: str) -> dict[str, list[dict[str, Any]]]:
+    """Реестр слагов -> {слаг: карточки} через ПРОИЗВОЛЬНЫЙ загрузчик борда.
+
+    `collect_boards` — тонкая обёртка над этим для однофазных ATS, где борд берётся одним
+    URL. SmartRecruiters нумерует выдачу страницами, поэтому ему нужен свой загрузчик,
+    но диагностика мёртвых бордов обязана остаться ОДНА: иначе счётчик протухания
+    разойдётся между адаптерами.
+
+    `fetch` возвращает `None`, если борд не отдался; исключение из загрузчика тоже
+    считается мёртвым бордом — один упавший работодатель не должен убивать источник.
     """
     sem = asyncio.Semaphore(ATS_BOARD_CONCURRENCY)
 
     async def _one(slug: str) -> tuple[str, list[dict[str, Any]] | None]:
         async with sem:
-            return slug, await fetch_board(url_for(slug), extract, source=source, board=slug)
+            try:
+                return slug, await fetch(slug)
+            except Exception as e:                       # граница чужого API
+                log.warning("{} board={}: {}: {}", source, slug, type(e).__name__, e)
+                return slug, None
 
     pairs = await asyncio.gather(*(_one(b) for b in boards))
     alive = {slug: jobs for slug, jobs in pairs if jobs is not None}
@@ -110,6 +137,16 @@ async def collect_boards(boards: list[str], url_for: Callable[[str], str],
         log.warning("{}: не ответил НИ ОДИН борд из {} — источник недоступен",
                     source, len(boards))
     return alive
+
+
+async def collect_boards(boards: list[str], url_for: Callable[[str], str],
+                         extract: Callable[[Any], list[dict[str, Any]]],
+                         *, source: str) -> dict[str, list[dict[str, Any]]]:
+    """Однофазный ATS: обход реестра одним URL на борд."""
+    async def _fetch(slug: str) -> list[dict[str, Any]] | None:
+        return await fetch_board(url_for(slug), extract, source=source, board=slug)
+
+    return await collect_boards_fetch(boards, _fetch, source=source)
 
 
 def pretty_company(slug: str) -> str:

@@ -30,6 +30,7 @@ _Handler._write  ← единственный писатель в сокет
 **Ответ — это значение.** Хендлеры возвращают `Resp` и не трогают сокет; пишет ровно один
 `_write`. Развязывает «что отвечаем» от «как пишем» и делает хендлеры тестируемыми —
 `tests/backend/presentation/test_server.py` дёргает их напрямую, без сокета и без порта.
+Реальный сокет, Host-гард и gzip проверяет `tests/integration/test_server_socket.py`.
 
 Маршрутизация — таблица `_GET_ROUTES` (путь -> метод), определённая после класса,
 а не цепочка `if`.
@@ -378,6 +379,74 @@ GET /api/accounts
 
 ---
 
+### GET /api/health
+
+**Назначение.** Состояние последнего прогона сбора как данные, а не строка лога: когда
+собирались, как давно это было, полон ли срез, какие источники деградировали и с какой
+ошибкой. Отвечает на вопрос «почему в ленте вчерашние вакансии» без открытия
+`logs/cron_collect.log`.
+
+**Request**
+
+```
+GET /api/health
+```
+
+**Response** `200` — срез с деградировавшим источником (`data/collect_run.json`, schema 1):
+
+```json
+{
+  "status": "degraded",
+  "finished_at": "2026-11-29T10:03:00+00:00",
+  "collected_at": 1770878400.0,
+  "cache_age_hours": 5.0,
+  "total": 144360,
+  "saved": true,
+  "degraded": ["hh"],
+  "sources": {
+    "hh": {"status": "degraded", "fresh": 20976, "prior": 20976, "carried": 0,
+           "total": 20976, "enriched": 20976, "duration_s": 123.4,
+           "error": "Timeout 30s"}
+  },
+  "last_error": "Timeout 30s"
+}
+```
+
+**Поля**
+
+- `status` — `ok` | `degraded` | `failed` | `skipped` из отчёта; отчёта нет -> `unknown`
+- `finished_at` — когда прогон закончился (ISO из отчёта) или `null`
+- `collected_at` — `cache_meta.json::collected_at`, метка последней **удачной** записи кеша
+  (`storage::collected_at`), или `null`
+- `cache_age_hours` — сколько часов с `collected_at` **на момент запроса**, считает сервер
+  (`server.py::_cache_age_hours`); метки нет -> `null`. В браузере возраст для баннера
+  считается отдельно, от `Date.now()` — здесь же нужен ответ для curl/мониторинга
+- `total` / `saved` — объём выдачи и была ли запись кеша; отчёта нет -> `null`
+- `degraded` — имена источников с потерей/переносом (`carried`)
+- `sources` — по источнику: `status`, `fresh`, `prior`, `carried`, `total`, `enriched`,
+  `duration_s`, `error` (поле, которого не было в отчёте, отдаётся как `null`)
+- `last_error` — последняя непустая `error` среди источников или `null`
+
+**Status Codes.** Всегда `200`, в том числе для `degraded`/`failed`: состояние сбора — это
+значение (`status`), а не ошибка транспорта. Мониторинг, считающий код ответа, иначе путал бы
+«отчёт не сформирован» с «сервер лёг»; недоступность самого сервера видна отказом соединения.
+
+**Implementation.** `_Handler._health_get` -> `server.py::_health_payload` ->
+`read_json_or(DATA_DIR / "collect_run.json", {})`
+
+**Edge cases**
+
+- Отчёта нет (первый запуск, `collect --force`, кеш от версии без отчёта) -> `status: unknown`,
+  `sources: {}`, остальные поля `null`; `collected_at`/`cache_age_hours` при этом считаются
+- Битый JSON (оборванная запись) -> как отсутствие отчёта, без 500
+- Наружу уходят **только** перечисленные поля: `_health_payload` пересобирает их по белому
+  списку, а не отдаёт файл целиком. В отчёте когда-нибудь окажется URL с токеном или путь
+  профиля — это та же дверь в `data/`, что закрывает `_ALLOWED_STATIC` (аудит 08.08.2026)
+- `sources` содержит и `ok`-источники: маршрут отдаёт отчёт, фильтрация «что показать
+  баннером» — в `model.js::degradedSources`
+
+---
+
 ### POST /api/apply
 
 **Назначение.** Отклик на вакансию в фоне через Playwright. Кнопка «🚀 Откликнуться
@@ -520,9 +589,9 @@ GET /api/search?q=python&city=Москва&sal=150000&limit=20&offset=0
   созданная `2026-07-08T20:00Z` вакансия в `2026-08-08T06:00Z` была `fresh` в ленте и
   `recent` в поиске, то есть выпадала из `fresh=fresh`
 - `source` — портал из белого списка `search.py::SOURCES`, а это **`tuple(config.SOURCES)`**,
-  то есть все двенадцать действующих источников: `hh` | `hirify` | `talanto` | `getmatch` |
-  `arbeitnow` | `himalayas` | `web3` | `themuse` | `jobicy` | `greenhouse` | `ashby` |
-  `devitjobs`. Свой кортеж здесь держать нельзя —
+  то есть все шестнадцать действующих источников: `hh` | `hirify` | `talanto` | `getmatch` |
+  `arbeitnow` | `himalayas` | `web3` | `jobicy` | `greenhouse` | `ashby` |
+  `devitjobs` | `habr` | `djinni` | `weworkremotely` | `lever` | `smartrecruiters`. Свой кортеж здесь держать нельзя —
   он уже разъезжался с реальным набором (getmatch, 01.08.2026), и новый портал молча выпадал
   из фильтра поиска, хотя в данных был
 - `limit` — int, потолок **100** (`LIMIT_MAX`)
@@ -607,7 +676,7 @@ GET /api/search?q=python&city=Москва&sal=150000&limit=20&offset=0
 **Response** `200` — `text/html; charset=utf-8`, содержимое `src/search.html` с подставленными
 опциями `<select id="source">`. Опции рендерит сервер из `config.SOURCES` (подпись — домен из
 `config.PORTAL_SITES`, неизвестный портал отдаёт свой код), в файле на их месте стоит маркер
-`<!-- SOURCE_OPTIONS -->`. Раньше список был захардкожен четырьмя порталами из двенадцати,
+`<!-- SOURCE_OPTIONS -->`. Раньше список был захардкожен четырьмя порталами из девяти,
 и пять источников с вакансиями в выдаче нельзя было отфильтровать через UI, хотя API их
 поддерживал (аудит dwh_demo 2026-08-09, F62).
 
@@ -678,6 +747,7 @@ python hh.py serve --port 8000
 
 curl -s http://127.0.0.1:8000/api/marks | head -c 200
 curl -s http://127.0.0.1:8000/api/chats | head -c 300
+curl -s http://127.0.0.1:8000/api/health | head -c 400
 curl -s "http://127.0.0.1:8000/api/search?q=python&limit=3"
 curl -si http://127.0.0.1:8000/feed-data.js | grep -i "content-encoding\|etag"
 curl -si -X POST http://127.0.0.1:8000/api/marks -d '[]'      # ожидаем 400

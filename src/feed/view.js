@@ -344,23 +344,53 @@ export function setSync(syncState) {
   el.className = `sync-status ${cls}`;
 }
 
-/* ── Баннер «данные устарели» (model.js::staleNow) ──
+/* ── Баннер «данные устарели» (model.js::collectNotice) ──
    Текст, а не иконка в углу: молчаливый отказ сбора уже один раз прожил трое суток
    незамеченным, и сигнал должен читаться, не требуя догадки. null -> прячем: баннер
-   обязан уметь ГАСНУТЬ, его перерисовывает тот же пятиминутный цикл, что и оверлей. */
+   обязан уметь ГАСНУТЬ, его перерисовывает тот же пятиминутный цикл, что и оверлей.
+
+   Два повода, и они НЕ взаимозаменяемы: возраст среза («данные старые») и отчёт сбора
+   («данные неполные» — источник деградировал, а его вакансии перенесены из прошлого
+   среза; кеш при этом свежий). Без `sources` текст ровно прежний — отчёта сбора может
+   не быть вовсе, и это нормальное состояние, а не повод менять формат. */
 export function setStale(notice) {
   const el = document.getElementById('stale-banner');
   if (!el) return;
   if (!notice) { el.hidden = true; el.textContent = ''; return; }
-  const { hours, at } = notice;
-  /* До двух суток счёт в часах (виден масштаб «проспали один прогон»), дальше в днях —
-     «79 ч» глазом не читается, а «3 дня» читается. */
-  const age = hours < 48 ? `${Math.round(hours)} ч` : `${Math.floor(hours / 24)} дн`;
-  const when = at.toLocaleString('ru-RU',
-    { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
-  el.textContent = `⚠ Данные устарели: срез от ${when}, это ${age} назад. `
-    + 'Сбор не доезжает до кеша — проверь logs/cron_collect.log (санити-гейт?) '
-    + 'и прогони python hh.py collect.';
+  const lines = [];
+  if (Number.isFinite(notice.hours) && notice.at) {
+    /* До двух суток счёт в часах (виден масштаб «проспали один прогон»), дальше в днях —
+       «79 ч» глазом не читается, а «3 дня» читается. */
+    const age = notice.hours < 48
+      ? `${Math.round(notice.hours)} ч` : `${Math.floor(notice.hours / 24)} дн`;
+    const when = notice.at.toLocaleString('ru-RU',
+      { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+    lines.push(`⚠ Данные устарели: срез от ${when}, это ${age} назад. `
+      + 'Сбор не доезжает до кеша — проверь logs/cron_collect.log (санити-гейт?) '
+      + 'и прогони python hh.py collect.');
+  }
+  const src = Array.isArray(notice.sources) ? notice.sources : [];
+  if (src.length) {
+    if (!lines.length) {
+      lines.push(`⚠ Сбор отработал неполно (${notice.status || 'unknown'}): `
+        + `проблемы у источников ${src.map(s => s.name).join(', ')}.`);
+    }
+    for (const s of src) {
+      const parts = [`свежих ${s.fresh ?? '?'}`, `перенесено ${s.carried ?? '?'}`];
+      if (s.error) parts.push(`ошибка: ${s.error}`);
+      lines.push(`${s.name}: ${s.status} — ${parts.join(', ')}`);
+    }
+    lines.push('Подробности — /api/health и logs/cron_collect.log.');
+  }
+  /* Уведомление без повода (ни возраста, ни источников) не должно занять пустую полосу:
+     `collectNotice` такого не отдаёт, но `setStale` — публичная точка, и пустой баннер
+     хуже отсутствующего. */
+  if (!lines.length) { el.hidden = true; el.textContent = ''; return; }
+  el.textContent = lines.join('\n');
+  /* pre-line: собранное из строк перечисление источников должно читаться столбиком, а не
+     одной простынёй. Инлайн, потому что класс баннера живёт в шаблоне CSS и правки
+     presentation-слоя не должны требовать правки темы. */
+  el.style.whiteSpace = 'pre-line';
   el.hidden = false;
 }
 

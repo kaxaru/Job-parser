@@ -27,6 +27,20 @@ def test_from_code_parses_portal_dialects(code, expected):
     assert SalaryPeriod.from_code(code) is expected
 
 
+@pytest.mark.parametrize("interval, expected", [
+    ("per-year-salary", SalaryPeriod.YEAR),
+    ("per-month-salary", SalaryPeriod.MONTH),
+    ("per-hour-wage", SalaryPeriod.HOUR),
+    ("PER-YEAR-SALARY", SalaryPeriod.YEAR),      # регистр — шум доставки
+    ("per-week-salary", None),                   # домен не умеет неделю — не угадываем
+    ("per-year", None),
+    ("", None),
+    (None, None),
+])
+def test_from_lever_parses_machine_intervals(interval, expected):
+    assert SalaryPeriod.from_lever(interval) is expected
+
+
 @pytest.mark.parametrize("usd_mid, expected", [
     (12, SalaryPeriod.HOUR),                     # < $300 -> почасовая
     (299, SalaryPeriod.HOUR),

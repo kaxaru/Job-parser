@@ -20,14 +20,21 @@ globalThis.CHAT_BOT_INTERVIEW_PY = 'bot-iv-PY';    /* код ЖЁЛТОГО фр
    инжекту. Метка стоит в прошлом относительно момента проверки, а не Date.now() теста. */
 globalThis.COLLECTED_AT_PY = 1_770_878_400 - 12 * 3600;
 globalThis.STALE_HOURS_PY = 2;
+/* Отчёт сбора: источник деградировал, вакансии перенесены из прошлого среза. Фолбэк
+   model.js — `{}` -> баннер молчал бы, хотя сбор сам себя назвал неполным. */
+globalThis.COLLECT_STATUS_PY = {
+  status: 'degraded',
+  degraded: ['hh'],
+  sources: { hh: { status: 'degraded', fresh: 0, carried: 20976, error: 'Timeout 30s' } },
+};
 /* Подписи исхода отклика: инжект — единственный ключ, фолбэк их десять. Сервер отдаёт
    транспортные статусы (`taken`/`busy`/…), поэтому коды в ленте обязаны приходить из
    Python, а не жить литералом в main.js (аудит 2026-09-22, §3.2). */
 globalThis.APPLY_LABELS_PY = { taken: 'ИЗ-ПАЙТОНА' };
 
 const {
-  APPLY_LABELS, SCHED_LABELS, STATUS_BTNS, cardTone, filterVacancies, isFrozenChat, isRemoteLike,
-  staleNow, statusInfo,
+  APPLY_LABELS, SCHED_LABELS, STATUS_BTNS, cardTone, collectNotice, degradedSources,
+  filterVacancies, isFrozenChat, isRemoteLike, staleNow, statusInfo,
 } = await import('../../src/feed/model.js');
 
 const vac = over => ({
@@ -92,5 +99,16 @@ describe('мост Python -> JS: инжект побеждает офлайн-ф
     const mark = 1_770_878_400 - 12 * 3600;            /* == COLLECTED_AT_PY */
     assert.equal(Math.round(staleNow(1_770_878_400_000).hours), 12);
     assert.equal(staleNow((mark + 3600) * 1000), null);   /* час после сбора — ещё свежо */
+  });
+
+  /* Отчёт сбора: баннер обязан взять источники ИЗ ИНЖЕКТА. Фолбэк `{}` молчит, и тест
+     падал бы, если модель вернулась бы к возрастному баннеру без потерь сбора. */
+  it('COLLECT_STATUS_PY задаёт источники баннера', () => {
+    assert.deepEqual(degradedSources(globalThis.COLLECT_STATUS_PY), [
+      { name: 'hh', status: 'degraded', fresh: 0, carried: 20976, error: 'Timeout 30s' },
+    ]);
+    const notice = collectNotice(1_770_878_400_000);
+    assert.equal(notice.status, 'degraded');
+    assert.deepEqual(notice.sources.map(s => s.name), ['hh']);
   });
 });

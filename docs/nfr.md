@@ -5,8 +5,9 @@
 
 ## Производительность
 
-**Сбор** — полный цикл (**12 источников** `config.SOURCES`: hh, hirify, talanto, getmatch,
-arbeitnow, himalayas, web3, themuse, jobicy, greenhouse, ashby, devitjobs; 34 города,
+**Сбор** — полный цикл (**16 источников** `config.SOURCES`: hh, hirify, talanto, getmatch,
+arbeitnow, himalayas, web3, jobicy, greenhouse, ashby, devitjobs, habr, djinni,
+weworkremotely, lever, smartrecruiters; 34 города,
 ~35 запросов; 125 916 уникальных вакансий в кеше на 13.08.2026) укладывается в 2 часа.
 Это не пожелание, а
 `ExecutionTimeLimit` крон-задачи `hh_collect` — `PT2H`, дальше планировщик снимает прогон.
@@ -102,7 +103,7 @@ Access-лог сервера заглушён до 4xx/5xx, иначе лент�
 подкласс `Source` под `@register_source(...)`, имя в `config.SOURCES` и **строка
 `from . import <модуль>` в `sources/__init__.py`**. Третья обязательна: регистрация — это
 side-effect импорта, без неё фабрика не попадёт в `base.py::_REGISTRY`, `get_source` вернёт
-`None`, и источник выпадет из сбора с одним `WARNING` в логе. Проверяется тем, что восемь
+`None`, и источник выпадет из сбора с одним `WARNING` в логе. Проверяется тем, что тринадцать
 порталов после hh добавлены именно так, без единой правки `hh.py::_run_source`.
 
 **Единая шкала между порталами** — грейд и период зарплаты переводятся в общий вид ОДИН раз,

@@ -218,6 +218,10 @@ def test_feed_globals_are_rebuilt_for_every_test(case, feed_globals):
     # Заведён после того, как санити-гейт трое суток отменял запись кеша, а лента при этом
     # пересобиралась каждый день из замороженного среза и выглядела живой.
     "COLLECTED_AT_PY", "STALE_HOURS_PY",
+    # отчёт последнего сбора (29.11.2026): статус прогона, деградировавшие источники и их
+    # `carried`/`error`. Возраст отвечает лишь «данные старые»; этот мост — «данные
+    # НЕПОЛНЫЕ», и до него второй отказ сбора был виден только в logs/cron_collect.log.
+    "COLLECT_STATUS_PY",
 ])
 def test_feed_data_defines_expected_global(name, feed_globals):
     """Каждый глобал, от которого зависит JS-лента, обязан присутствовать в бандле.
@@ -505,12 +509,16 @@ def test_portal_sites_bridge_carries_the_domain_of_every_source(feed_globals):
         "arbeitnow": "arbeitnow.com",
         "himalayas": "himalayas.app",
         "web3":      "web3.career",
-        "themuse":   "themuse.com",
         "jobicy":    "jobicy.com",
         # ATS работодателей: общего сайта-витрины у источника нет, подпись — имя платформы
         "greenhouse": "greenhouse.io",
         "ashby":      "ashbyhq.com",
         "devitjobs":  "devitjobs.uk",
+        "habr":       "career.habr.com",
+        "djinni":     "djinni.co",
+        "weworkremotely": "weworkremotely.com",
+        "lever":      "lever.co",
+        "smartrecruiters": "smartrecruiters.com",
     }
 
 
@@ -625,3 +633,49 @@ def test_missing_cache_mark_is_injected_as_null(tmp_path):
     отсекает всё, что не положительное число, но врать ему на входе всё равно нельзя."""
     text = _build_feed_data(tmp_path, collected_at=lambda: None)
     assert _const(text, "COLLECTED_AT_PY") is None
+
+
+# ─── Отчёт сбора: неполные данные (29.11.2026) ─────────────────────────────────
+# Возраст среза закрывает только «сбор не доехал до кеша». Кеш может быть СВЕЖИМ и при
+# этом неполным: санити-гейт не отменил запись, источник отдал огрызок, его вакансии
+# перенесены из прошлого среза (`carried`). До отчёта это было видно только в
+# logs/cron_collect.log, то есть по сути нигде.
+def test_collect_status_is_empty_object_without_report(tmp_path):
+    """Отчёта нет (первый запуск, кеш от версии без него) -> `{}`, а не `null`.
+
+    Пустой объект — это «поводов нет» для `model.js::degradedSources`: баннер остаётся
+    ровно прежним, только про возраст. `null` потребовал бы отдельной ветки в JS, и она
+    рано или поздно разошлась бы с `{}` — а различия между этими состояниями нет."""
+    assert _const(_build_feed_data(tmp_path), "COLLECT_STATUS_PY") == {}
+
+
+def test_collect_status_bridge_carries_the_degraded_source(tmp_path):
+    """Деградировавший источник уезжает в бандл ЦЕЛЫМ отчётом, а не списком имён.
+
+    Ленте нужны `status`, `fresh`, `carried` и `error` каждого источника: имя без цифр
+    не отвечает, насколько просело, и «посмотри в лог» остаётся единственным путём."""
+    data = tmp_path / "data"
+    data.mkdir()
+    report = {
+        "schema": 1,
+        "status": "degraded",
+        "saved": True,
+        "total": 144360,
+        "degraded": ["hh"],
+        "sources": {"hh": {"status": "degraded", "fresh": 20976, "prior": 20976,
+                           "carried": 0, "total": 20976, "enriched": 20976,
+                           "duration_s": 123.4, "error": "Timeout 30s"}},
+    }
+    (data / "collect_run.json").write_text(json.dumps(report), encoding="utf-8")
+    assert _const(_build_feed_data(tmp_path), "COLLECT_STATUS_PY") == report
+
+
+def test_corrupt_collect_report_does_not_break_the_build(tmp_path):
+    """Оборванная запись отчёта не роняет сборку ленты: read_json_or отдаёт `{}`.
+
+    Файл пишется тем же процессом сбора, что и читается, — битым он бывает после падения
+    посреди записи, и превращать это в отказ СБОРКИ ленты было бы хуже исходной проблемы."""
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "collect_run.json").write_text('{"status": "ok"', encoding="utf-8")
+    assert _const(_build_feed_data(tmp_path), "COLLECT_STATUS_PY") == {}

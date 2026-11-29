@@ -2,16 +2,18 @@
 
 ## Что это за система
 
-Агрегатор IT-вакансий с автооткликами. Собирает вакансии с **12 источников**
-(`config.SOURCES`: hh, hirify, talanto, getmatch, arbeitnow, himalayas, web3, themuse,
-jobicy, greenhouse, ashby, devitjobs), классифицирует их, показывает в локальной ленте
-и дашборде, а по расписанию сам откликается на подходящие через Playwright.
+Агрегатор IT-вакансий с автооткликами. Собирает вакансии с **16 источников**
+(`config.SOURCES`: hh, hirify, talanto, getmatch, arbeitnow, himalayas, web3,
+jobicy, greenhouse, ashby, devitjobs, habr, djinni, weworkremotely, lever,
+smartrecruiters), классифицирует их, показывает в локальной ленте и дашборде, а по
+расписанию сам откликается на подходящие через Playwright.
 
-Девять из двенадцати — доски объявлений; greenhouse и ashby устроены иначе, это job-борды
-САМИХ РАБОТОДАТЕЛЕЙ, где охват задаёт наш реестр компаний, а не портал (`docs/collect.md`).
+Двенадцать из шестнадцати — доски объявлений; greenhouse, ashby, lever и
+smartrecruiters устроены иначе, это job-борды САМИХ работодателей, где охват задаёт
+наш реестр компаний, а не портал (`docs/collect.md`).
 
 Автоотклик — **только HH** (`candidates.py::pick_candidates` отбрасывает `v.source != "hh"`):
-остальные одиннадцать источников дают рынок и аналитику, кликать там нечем.
+остальные пятнадцать источников дают рынок и аналитику, кликать там нечем.
 
 Одиночный пользователь, всё крутится локально на Windows, база — JSON-файлы на диске
 (109 798 вакансий в кеше, `data/vacancies_raw.json` ~494 МБ на 07.08.2026).
@@ -48,7 +50,7 @@ god-модуль `autoclick.py` на 1486 строк и шесть незави�
 
 ## Доменное знание — в домене, а не в адаптерах
 
-Обратная сторона того же правила: если один и тот же вопрос решают девять ACL, ответы
+Обратная сторона того же правила: если один и тот же вопрос решают шестнадцать ACL, ответы
 разъезжаются. С ростом числа порталов это перестало быть теорией, и два куска знания
 переехали из `sources/*` в `domain/`.
 
@@ -83,11 +85,13 @@ web3.career, и порог «это годовая?» успел разойти�
 ```
 HH.ru (HTML+JSON)        ─┐
 hirify · talanto          │
-getmatch (JSON, RU)       │
+getmatch · habr (JSON, RU)│
 arbeitnow · himalayas     ├─ ACL ─> VacancyRecord ─> vacancies_raw.json ─┬─> лента (feed.html)
-web3 · themuse · jobicy   │  + дедуп   (domain.Vacancy                   ├─> дашборд (Plotly)
+web3 · jobicy             │  + дедуп   (domain.Vacancy                   ├─> дашборд (Plotly)
 devitjobs (JSON, global)  │            + payload хранения)               └─> отбор кандидатов
-greenhouse · ashby       ─┘                                                  │ только source=hh
+djinni · weworkremotely   │                                                  │ только source=hh
+greenhouse · ashby        │                                                  │
+lever · smartrecruiters  ─┘                                                  │
   (ATS работодателей)                                                        │
                                                          Playwright ◄────────┘
                                                               │
@@ -122,12 +126,13 @@ greenhouse · ashby       ─┘                                                
 адаптерам: `normalize_each` (изоляция сбоя НА КАРТОЧКЕ — кривая запись не роняет портал
 целиком), исключение `ListIncomplete` и сверку собранного списка с заявленным порталом
 `total` — `base.py::check_list_complete`; `base.py::get_page_with_empty_retry` — перепроверка
-пустой страницы (была скопирована в arbeitnow/himalayas/themuse, теперь одна); `base.py::warn_if_hole`
+пустой страницы (была скопирована в arbeitnow/himalayas, теперь одна); `base.py::warn_if_hole`
 — единый сигнал «обход оборван на пустой странице»; `base.py::it_only`/`is_it_only_survivor` —
 IT-фильтр общих бордов (был размножен по шести адаптерам инлайн). Второй такой же общий модуль —
 `sources/ats.py`: обход реестра бордов работодателей, `ats.py::board_jobs` (разбор поля
-`jobs` борда — дословная копия у ashby/greenhouse), счётчик протухших слагов и восстановление
-имени компании из слага; он общий для greenhouse и ashby ровно по той же причине, по какой
+`jobs` — общий у ashby/greenhouse), `ats.py::bare_list` (голый массив Lever) и
+`ats.py::collect_boards_fetch` (общий счётчик протухших слагов для четырёх ATS);
+он общий для greenhouse/ashby/lever/smartrecruiters ровно по той же причине, по какой
 `ListIncomplete` живёт в `base.py`. У адаптера остаётся ровно то, что у него своё:
 порог `CFG.list_loss_max_ratio` с обоснованием замера (hirify 2 %, talanto 2 %, getmatch
 25 % — портал маленький, одна страница это 13 %) и вид идентификатора сбойной страницы
@@ -202,8 +207,10 @@ watchdog против зависаний.
 Всё в `data/`; логи — отдельно, в `logs/` (см. ниже). Три категории с разным жизненным
 циклом:
 
-**Кеш данных** — `vacancies_raw.json`, `cache_meta.json`, `fx_rates.json`. Перезаписывается
-сбором, защищён санити-гейтом. Потеря не критична, восстанавливается пересбором.
+**Кеш данных** — `vacancies_raw.json`, `cache_meta.json`, `collect_run.json`, `fx_rates.json`.
+Перезаписывается сбором, защищён санити-гейтом. Потеря не критична, восстанавливается
+пересбором. `collect_run.json` — отчёт последнего прогона (статусы источников и перенос
+прошлых записей), его читают `/api/health` и баннер ленты.
 
 **Состояние пользователя** — `marks.json`, `applied_log.jsonl`, `response_status.json`,
 `chat_messages.json`, `form_vacancies.json`. **Переживает любой пересбор**, сбор их не трогает.
@@ -225,7 +232,7 @@ watchdog против зависаний.
 Сознательный выбор, не технический долг. Один пользователь, один писатель на файл,
 объём 109 798 записей (~494 МБ на 07.08.2026). JSON даёт читаемость глазами, тривиальный
 бэкап (копия папки) и отсутствие миграций. Это и верхняя граница подхода: рост кеша
-с приходом одиннадцати доп-источников уже потребовал оптимизации загрузки (67 -> 29 с) и отсева не-IT
+с приходом дополнительных источников уже потребовал оптимизации загрузки (67 -> 29 с) и отсева не-IT
 на входе у общих job-бордов (`config.GLOBAL_SOURCES_IT_ONLY`), иначе 67k посторонних
 записей удвоили бы файл.
 
@@ -256,17 +263,17 @@ watchdog против зависаний.
 ## Мост Python -> JS
 
 Лента — статические файлы, но часть констант обязана совпадать с Python. Чтобы они не
-разошлись молча, `feed.py::build_feed` инжектит в `feed-data.js` **25 глобалов**: данные
-(`VACANCIES`, `SAL_MAX`, `SAVED_MARKS`), курсы (`FX_RATES`, `FX_ALIAS`) и двадцать
-мостовых констант с суффиксом `_PY` — `STATE_LABELS_PY`, `RESUME_CORE_PY`,
+разошлись молча, `feed.py::build_feed` инжектит в `feed-data.js` **27 глобалов**: данные
+(`VACANCIES`, `SAL_MAX`, `SAVED_MARKS`), курсы (`FX_RATES`, `FX_ALIAS`) и
+мостовые константы с суффиксом `_PY` — `STATE_LABELS_PY`, `RESUME_CORE_PY`,
 `RESUME_TIERS_PY`, `RESUME_ROLE_FIT_PY`, `RESUME_CORE_SAT_PY`, `LANG_KEYS_PY`,
 `RESUME_LANGS_PY`, `RESUME_LANG_FIT_PY`, `MARK_VALUES_PY`, `APPLY_LABELS_PY`, `SCHED_LABELS_PY`,
 `REMOTE_LIKE_PY`, `EMP_LABELS_PY`, `CHAT_FROZEN_PY`, `PORTAL_SITES_PY`,
 `DISCARD_STATES_PY`, `INVITED_STATES_PY`, `FEED_COVER_TEMPLATES_PY`,
-`COLLECTED_AT_PY`, `STALE_HOURS_PY`.
+`COLLECTED_AT_PY`, `STALE_HOURS_PY`, `COLLECT_STATUS_PY`.
 
 Что стоит за менее очевидными: `PORTAL_SITES_PY` — подпись портала в карточке
-(`config.PORTAL_SITES`; с девятью источниками хардкод домена в JS разъехался бы первым);
+(`config.PORTAL_SITES`; с шестнадцатью источниками хардкод домена в JS разъехался бы первым);
 `SCHED_LABELS_PY` и `REMOTE_LIKE_PY` — подписи формата работы и «что считается удалёнкой»,
 оба из домена (`Schedule.label`, `schedule.py::REMOTE_LIKE_CODES`), заведены 08.08.2026
 вместе с фиксом расхождения «офис или удалёнка»; `EMP_LABELS_PY` — подписи форм

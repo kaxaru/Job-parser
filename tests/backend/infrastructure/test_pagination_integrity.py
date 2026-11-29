@@ -1,21 +1,21 @@
-"""Целостность обхода страниц у arbeitnow и themuse: пустая страница != конец выдачи.
+"""Целостность обхода страниц у arbeitnow: пустая страница != конец выдачи.
 
 Инцидент 07.08.2026 (himalayas): портал под троттлингом начинает отдавать HTTP 200 с пустым
 списком, внешне неотличимый от «вакансии кончились». Ретраи транспорта на это не срабатывают
 — ответ пришёл, он просто пустой. Обход выходил по первой пустой странице и отчитывался
 успехом: 12 043 вакансии из 26 216 легли в кеш под видом полного среза.
 
-himalayas тогда получил перепроверку пустой страницы (`himalayas.py::_get_page`), а два
-других адаптера с той же схемой обхода — нет. Здесь проверяется, что урок перенесён:
-перепроверка есть у обоих, и обрыв обхода на ДЫРЕ (за пустой страницей в той же пачке
-данные ещё есть) не проходит молча.
+himalayas тогда получил перепроверку пустой страницы (`himalayas.py::_get_page`), а
+arbeitnow с той же схемой обхода — нет. Здесь проверяется, что урок перенесён:
+перепроверка есть, и обрыв обхода на ДЫРЕ (за пустой страницей в той же пачке данные ещё
+есть) не проходит молча.
 """
 import asyncio
 
 import pytest
 
 from hrwork.infrastructure.net import http as H
-from hrwork.infrastructure.sources import arbeitnow, base, themuse
+from hrwork.infrastructure.sources import arbeitnow, base
 
 #: пустая страница -> 1 запрос + 3 перепроверки (base.EMPTY_PAGE_RETRY.probes)
 PROBES_ON_EMPTY = 4
@@ -69,19 +69,6 @@ def test_arbeitnow_empty_page_is_rechecked_and_throttled_data_is_taken(monkeypat
 def test_arbeitnow_page_empty_after_all_rechecks_is_the_end_of_the_list(monkeypatch):
     urls = _bodies(monkeypatch, [b'{"data": []}'])
     assert asyncio.run(arbeitnow.ArbeitnowSource()._get_page(7)) == []
-    assert len(urls) == PROBES_ON_EMPTY
-
-
-def test_themuse_empty_page_is_rechecked_and_throttled_data_is_taken(monkeypatch):
-    urls = _bodies(monkeypatch, [b'{"results": []}', b'{"results": [{"id": "1"}]}'])
-    got = asyncio.run(themuse.ThemuseSource()._get_page("category=IT", 7))
-    assert got == [{"id": "1"}]
-    assert len(urls) == 2
-
-
-def test_themuse_page_empty_after_all_rechecks_is_the_end_of_the_list(monkeypatch):
-    urls = _bodies(monkeypatch, [b'{"results": []}'])
-    assert asyncio.run(themuse.ThemuseSource()._get_page("category=IT", 7)) == []
     assert len(urls) == PROBES_ON_EMPTY
 
 
@@ -145,25 +132,3 @@ def test_arbeitnow_exhausted_crawl_does_not_warn_about_the_limit(monkeypatch):
     monkeypatch.setattr(src, "_get_page", one_page)
     asyncio.run(src.collect())
     assert fake.warnings == []
-
-
-@pytest.mark.parametrize("chunks, expected", [
-    ([[{}], [], [{}]], 1),
-    ([[{}], [], []], 0),
-    ([[{}], [{}], []], 0),
-    ([[], [], []], 0),
-])
-def test_themuse_reports_a_break_on_a_hole_only(monkeypatch, chunks, expected):
-    fake = _Log()
-    monkeypatch.setattr(base, "log", fake)
-    base.warn_if_hole([5, 6, 7], chunks, source="themuse", query="category=IT")
-    assert len(fake.warnings) == expected
-
-
-def test_themuse_hole_warning_names_the_query_it_happened_in(monkeypatch):
-    fake = _Log()
-    monkeypatch.setattr(base, "log", fake)
-    base.warn_if_hole([5, 6, 7], [[{}], [], [{}]], source="themuse", query="category=IT")
-    assert fake.warnings == [
-        "themuse [category=IT]: обход оборван на ПУСТОЙ странице 6, но страница 7 той же "
-        "пачки отдала данные — выдача НЕ кончилась, часть вакансий не собрана"]

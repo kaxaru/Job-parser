@@ -8,9 +8,10 @@ import {
   pullJson, pushServer, saveLocal,
 } from './marks.js';
 import {
-  APPLY_LABELS, abCompare, abText, appliedInRange, cardPaint, convert, countActiveFilters, crmStats,
+  APPLY_LABELS, abCompare, abText, appliedInRange, cardPaint, collectNotice, convert,
+  countActiveFilters, crmStats,
   effectiveApplied, effectiveChat, effectiveStatus, esc, fmtK, isPersonalChat, journalById,
-  pickSummary, pulseLine, staleNow, syntheticCard, waitingByAccount,
+  pickSummary, pulseLine, syntheticCard, waitingByAccount,
 } from './model.js';
 import { createStore } from './store.js';
 import {
@@ -272,7 +273,7 @@ const UI_DEFAULTS = [['data-sort', 'none', 'sort'], ['data-status', 'all', 'stat
 /* Группы-СЕЛЕКТЫ (Формат, Портал): тот же контракт, что у пилюль — id элемента, ключ состояния,
    дефолт. Отдельный список, потому что пилюли зажигаются классом `active`, а селект — значением
    элемента; роль и та, и другая одна: ОДИН список дефолтов на разметку и сброс. «Портал» был
-   рядом из 13 пилюль до 24.09.2026 (решение владельца, по образцу «Формата» 23.09). */
+   рядом пилюль до 24.09.2026 (решение владельца, по образцу «Формата» 23.09). */
 const SELECT_GROUPS = [['sched-sel', 'schedule', 'all'], ['source-sel', 'source', 'all']];
 
 /* Сброс группы к дефолту: зажечь дефолтную пилюлю, а если её нет в разметке — просто снять
@@ -860,9 +861,9 @@ async function initOverlay() {
 store.update({});   /* notify -> render */
 initSync();
 initOverlay();
-setStale(staleNow());
+setStale(collectNotice());
 /* Вкладка живёт открытой весь день, а one-shot оверлей устаревал до F5 (fix.md №11):
    ре-полл раз в 5 мин — все ветки initOverlay идемпотентны (инжекты обновляют счётчики).
-   Баннер возраста среза пересчитывается тем же тиком: вкладку не перезагружают сутками,
-   и порог должен переступаться сам, без F5. */
-setInterval(() => { initOverlay(); setStale(staleNow()); }, 5 * 60 * 1000);
+   Баннер (возраст среза + потери сбора) пересчитывается тем же тиком: вкладку не
+   перезагружают сутками, и порог должен переступаться сам, без F5. */
+setInterval(() => { initOverlay(); setStale(collectNotice()); }, 5 * 60 * 1000);

@@ -18,6 +18,8 @@ import {
   employmentLabel,
   hrReplyTime,
   staleAge,
+  collectNotice,
+  degradedSources,
 } from '../../src/feed/model.js';
 
 /* Фабрика вакансии с дефолтами — переопределяем только нужные поля в каждом тесте.
@@ -1208,6 +1210,91 @@ describe('staleAge — возраст среза против порога', () 
       assert.equal(staleAge(value, 36, now), null);
     });
   }
+});
+
+
+/* ── Отчёт сбора: неполные данные ───────────────────────────────────────────────
+   Кеш может быть СВЕЖИМ и неполным одновременно: санити-гейт не отменил запись, но
+   источник отдал огрызок, и его вакансии перенесены из прошлого среза. Возрастная метка
+   такой прогон не отличает от здорового — нужен `data/collect_run.json`. */
+describe('degradedSources — что сбор назвал проблемным', () => {
+  const hh = { status: 'degraded', fresh: 20976, carried: 0, error: 'Timeout 30s' };
+
+  it('деградировавший источник назван со свежими, переносом и ошибкой', () => {
+    const report = {
+      status: 'degraded',
+      degraded: ['hh'],
+      sources: { hh, himalayas: { status: 'ok', fresh: 26148, carried: 0, error: null } },
+    };
+    assert.deepEqual(degradedSources(report), [
+      { name: 'hh', status: 'degraded', fresh: 20976, carried: 0, error: 'Timeout 30s' },
+    ]);
+  });
+
+  /* Перенос из прошлого среза — проблема даже при `status: ok`: вакансий этого портала
+     в свежем срезе нет, и лента честно показывает вчерашние. */
+  it('carried > 0 — проблема даже при статусе ok', () => {
+    const report = { sources: { jobicy: { status: 'ok', fresh: 0, carried: 512, error: null } } };
+    assert.deepEqual(degradedSources(report), [
+      { name: 'jobicy', status: 'ok', fresh: 0, carried: 512, error: null },
+    ]);
+  });
+
+  /* disabled — выключен в конфиге, skipped — кеш был свеж и сбор не пошли. Это не потеря
+     данных, и тревожить баннером нельзя: иначе он горит постоянно и перестаёт читаться. */
+  it('disabled и skipped — не проблема', () => {
+    const report = {
+      status: 'skipped',
+      sources: {
+        web3: { status: 'disabled', fresh: 0, carried: 0, error: null },
+        hh: { status: 'ok', fresh: 20976, carried: 0, error: null },
+      },
+    };
+    assert.deepEqual(degradedSources(report), []);
+  });
+
+  it('имя из degraded попадает в список даже без записи источника', () => {
+    assert.deepEqual(degradedSources({ degraded: ['talanto'], sources: {} }), [
+      { name: 'talanto', status: 'unknown', fresh: null, carried: null, error: null },
+    ]);
+  });
+
+  it('отчёта нет -> пусто (поведение до 29.11.2026)', () => {
+    assert.deepEqual(degradedSources({}), []);
+    assert.deepEqual(degradedSources(null), []);
+  });
+});
+
+describe('collectNotice — поводы зажечь баннер', () => {
+  const collected = 1_770_878_400;                    /* секунды эпохи, фиксированные */
+  const now = collected * 1000;
+  const hh = { status: 'degraded', fresh: 0, carried: 20976, error: 'Timeout 30s' };
+
+  it('свежий срез и здоровый отчёт — молчание', () => {
+    const report = { status: 'ok', sources: { hh: { status: 'ok', fresh: 1, carried: 0 } } };
+    assert.equal(collectNotice(now, report, collected - 5 * 3600, 36), null);
+  });
+
+  /* Свежий кеш + потерянный источник: `hours`/`at` пустые, но уведомление ЕСТЬ — иначе
+     деградация была бы видна только в /api/health, то есть опять не в ленте. */
+  it('свежий срез, но источник деградировал — баннер без возраста', () => {
+    const report = { status: 'degraded', degraded: ['hh'], sources: { hh } };
+    assert.deepEqual(collectNotice(now, report, collected - 5 * 3600, 36), {
+      hours: null,
+      at: null,
+      status: 'degraded',
+      sources: [{ name: 'hh', status: 'degraded', fresh: 0, carried: 20976,
+                  error: 'Timeout 30s' }],
+    });
+  });
+
+  it('старый срез и потерянный источник — оба повода в одном уведомлении', () => {
+    const report = { status: 'degraded', degraded: ['hh'], sources: { hh } };
+    const notice = collectNotice(now, report, collected - 79 * 3600, 36);
+    assert.equal(Math.round(notice.hours), 79);
+    assert.equal(notice.at.getTime(), (collected - 79 * 3600) * 1000);
+    assert.deepEqual(notice.sources.map(s => s.name), ['hh']);
+  });
 });
 
 

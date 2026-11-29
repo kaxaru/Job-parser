@@ -204,8 +204,9 @@ foreach ($n in "hh_apply","hh_collect","hh_chat") {
 прогонами — поднять руками:
 `cd dwh_demo; docker compose up -d --wait clickhouse mssql metabase`.
 
-**Что делает.** Пересбор вакансий ДВЕНАДЦАТИ источников (hh, hirify, talanto, getmatch,
-arbeitnow, himalayas, web3, themuse, jobicy, greenhouse, ashby, devitjobs — фактический
+**Что делает.** Пересбор вакансий ШЕСТНАДЦАТИ источников (hh, hirify, talanto, getmatch,
+arbeitnow, himalayas, web3, jobicy, greenhouse, ashby, devitjobs, habr, djinni,
+weworkremotely, lever, smartrecruiters — фактический
 список всегда в `config.py::SOURCES`)
 -> `data/vacancies_raw.json`, следом освежает ленту, поиск, дашборд и DWH из этого же среза.
 

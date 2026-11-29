@@ -27,7 +27,8 @@ from hrwork.infrastructure import storage
 from hrwork.infrastructure.net.http import RETRY_PATIENT, RetryPolicy, fetch_json_retry
 from hrwork.infrastructure.storage import VacancyRecord
 
-from .base import Source, check_list_complete, normalize_each, register_source
+from .base import Source, check_list_complete, register_source
+from .enrich import EnrichPlan, enrich_with_cache
 from .hh import BROWSER_UA
 
 
@@ -86,7 +87,7 @@ def _clean_city(loc: str | None) -> str:
 # на разных срезах разное (аудит 08.08.2026).
 # Таблицы грейдов здесь НЕТ — её ведёт домен (Experience.from_grades). Своя копия
 # РАСХОДИЛАСЬ с ним: «junior» она клала в «Без опыта», тогда как hirify/getmatch/himalayas/
-# jobicy/themuse через домен дают «1–3 года» (найдено аудитом 07.08.2026). Один и тот же
+# jobicy через домен дают «1–3 года» (найдено аудитом 07.08.2026). Один и тот же
 # грейд обязан значить одно и то же на всех порталах — по нему идут и отбор под отклик,
 # и срез salary_by_experience. Заодно точное равенство не понимало «Mid-level» и «Senior/Lead»,
 # а вхождение подстроки в домене понимает.
@@ -104,6 +105,11 @@ def _title(it: dict[str, Any]) -> str:
 def _sig(it: dict[str, Any]) -> str:
     """Маркер изменения для инкрементального enrich (last_verified_at, иначе published_at)."""
     return it.get("last_verified_at") or it.get("published_at") or ""
+
+
+def _cache_key(it: dict[str, Any]) -> str:
+    """Ключ записи в общем кеше описаний; один и тот же в `vid=` и в `EnrichPlan`."""
+    return f"talanto_{it.get('id')}"
 
 
 def _meta_header(it: dict[str, Any], full: dict[str, Any] | None) -> str:
@@ -154,7 +160,7 @@ def _normalize(it: dict[str, Any], full: dict[str, Any] | None = None, *,
         at = storage.now_iso() if enriched else None
     name = it.get("title", "")
     vac = build_vacancy(
-        vid=f"talanto_{it.get('id')}",          # неймспейс — не сталкивается с id HH/hirify
+        vid=_cache_key(it),                     # неймспейс — не сталкивается с id HH/hirify
         name=name,
         city=_clean_city(it.get("location")),
         city_id="",
@@ -236,65 +242,24 @@ class TalantoSource(Source):
         # Этап 2: инкрементальный enrich описаний (тот же паттерн, что hirify): кеш по _sig,
         # /jobs/{id} только для новых/изменившихся, не-IT тайтлы не обогащаем вовсе
         # (is_hard_non_it ДО enrich — как у HH: не качаем карточки заведомо чужих).
-        cache = storage.load_desc_cache()
-        reuse: list[tuple[dict[str, Any], dict[str, Any]]] = []   # sig совпал и не протух
-        todo: list[dict[str, Any]] = []                           # кандидаты на /jobs/{id}
-        skipped: list[dict[str, Any]] = []                        # не-IT: карточку не тянем
-        stale: dict[str, dict[str, Any]] = {}                     # та же версия, но описание протухло
-        for it in items:
-            vid, sig = f"talanto_{it.get('id')}", _sig(it)
-            hit = cache.get(vid)
-            if storage.cache_hit_usable(hit, sig):
-                reuse.append((it, hit))
-                continue
-            if storage.cache_hit_matches(hit, sig):
-                stale[vid] = hit
-            # не-IT тайтл идёт мимо enrich, но НЕ мимо выдачи: раньше такая запись, уже
-            # лежащая в кеше с протухшим описанием, не попадала ни в reuse, ни в todo,
-            # ни в хвост — и молча исчезала из среза.
-            (skipped if is_hard_non_it(_title(it)) else todo).append(it)
-        todo.sort(key=lambda it: it.get("published_at") or "", reverse=True)   # свежие — в приоритет
-        # Бюджет /jobs/{id} — СНАЧАЛА тем, у кого описания нет вовсе (та же схема, что в
-        # `hirify.py::collect`). У протухших оно есть и переживает прогон (fallback ниже),
-        # а у никогда-не-обогащённых альтернатива — пустое описание. Иначе экспирация съедает
-        # весь бюджет: ~40k вакансий при `TALANTO_ENRICH_MAX = 600` и жизни записи 14 дней
-        # дают потолок покрытия 8 400 = 21 %. Сортировка стабильная, порядок «свежие раньше»
-        # внутри групп сохраняется.
-        todo.sort(key=lambda it: f"talanto_{it.get('id')}" in stale)
-        to_enrich, tail = todo[:CFG.enrich_max], todo[CFG.enrich_max:]
-
-        esem = asyncio.Semaphore(CFG.enrich_conc)
-
-        async def _fetch_full(it: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
-            async with esem:
-                full = await self._get_one(it.get("id", ""))
-            return it, full
-
-        def _from_cache(pair: tuple[dict[str, Any], dict[str, Any]]) -> VacancyRecord:
-            it, hit = pair
-            return _normalize(it, cached_desc=hit["description_html"], enriched_at=hit.get("at"))
-
-        def _from_full(pair: tuple[dict[str, Any], dict[str, Any] | None]) -> VacancyRecord:
-            return _normalize(pair[0], pair[1])
-
-        def _from_tail(it: dict[str, Any]) -> VacancyRecord:
-            hit = stale.get(f"talanto_{it.get('id')}")
-            if hit is None:
-                return _normalize(it)           # описания не было — доберём следующим прогоном
-            # Карточку не тянем (бюджет кончился или тайтл не-IT), а описание в кеше есть:
-            # ПРОТУХШЕЕ ЛУЧШЕ ПУСТОГО. Метку `at` переносим как есть — запись остаётся
-            # кандидатом на обновление, но уже скачанный текст больше не стирается.
-            return _normalize(it, cached_desc=hit["description_html"], enriched_at=hit.get("at"))
-
-        fetched = list(await asyncio.gather(*(_fetch_full(it) for it in to_enrich))) if to_enrich else []
-        # Нормализация — через normalize_each: кривая карточка портала не должна ронять
-        # источник целиком (иначе санити-гейт видит нулевой срез и морозит кеш всех порталов).
-        out = normalize_each(reuse, _from_cache, source="talanto")
-        enriched = normalize_each(fetched, _from_full, source="talanto")
-        out += enriched
-        rest = tail + skipped
-        kept_stale = sum(1 for it in rest if f"talanto_{it.get('id')}" in stale)
-        out += normalize_each(rest, _from_tail, source="talanto")
-        log.info("talanto: собрано {} (кеш {}, дозагружено {}, протухший кеш {}, без описания {})",
-                 len(out), len(reuse), len(enriched), kept_stale, len(rest) - kept_stale)
-        return out
+        plan = EnrichPlan(
+            source="talanto",
+            budget=CFG.enrich_max,
+            concurrency=CFG.enrich_conc,
+            cache_key=_cache_key,
+            sig=_sig,
+            freshness=lambda it: str(it.get("published_at") or ""),
+            # не-IT тайтл идёт мимо enrich, но НЕ мимо выдачи: карточку не тянем, а если
+            # описание уже лежит в кеше — оно переживает прогон.
+            skip=lambda it: is_hard_non_it(_title(it)),
+            missing=lambda full: not (full or {}).get("description"),
+        )
+        return await enrich_with_cache(
+            items,
+            plan=plan,
+            fetch=lambda it: self._get_one(it.get("id", "")),
+            normalize_cached=lambda it, hit: _normalize(
+                it, cached_desc=hit["description_html"], enriched_at=hit.get("at")),
+            normalize_fetched=lambda it, full: _normalize(it, full),
+            normalize_plain=_normalize,
+        )

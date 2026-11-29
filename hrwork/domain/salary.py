@@ -65,6 +65,17 @@ class SalaryPeriod(Enum):
         return None
 
     @classmethod
+    def from_lever(cls, interval: str | None) -> "SalaryPeriod | None":
+        """`salaryRange.interval` Lever -> период. Незнакомое значение -> None.
+
+        У Lever период — отдельное машинное поле, а не свободная строка: `per-year-salary`
+        и `per-hour-wage` встречаются в реальной выдаче. Недельный/дневной период домен
+        не представляет (в нём есть только час/месяц/год), поэтому такие значения
+        ОТБРАСЫВАЮТСЯ вместе с вилкой, а не пересчитываются догадкой.
+        """
+        return _LEVER_INTERVALS.get(str(interval or "").strip().lower())
+
+    @classmethod
     def infer(cls, usd_mid: float | None) -> "SalaryPeriod":
         """Период ПО ВЕЛИЧИНЕ, когда портал его не назвал. Эвристика, и она осознанная:
         у hirify периода нет в схеме вовсе, у web3.career `salary_unit` заполнен примерно
@@ -102,6 +113,15 @@ _PERIOD_WORDS: list[tuple[SalaryPeriod, frozenset[str]]] = [
     (SalaryPeriod.MONTH, frozenset({"month", "monthly", "per_month", "мес", "месяц"})),
     (SalaryPeriod.YEAR,  frozenset({"year", "yearly", "annual", "annually", "per_year", "год"})),
 ]
+
+# Машинные интервалы Lever (`salaryRange.interval`) -> доменный период. Отдельная таблица,
+# а не `_PERIOD_WORDS`: это не свободный диалект, а фиксированные значения API; неизвестное
+# значение обязано дать None, иначе ошибка периода станет ошибкой в 12 раз.
+_LEVER_INTERVALS: dict[str, SalaryPeriod] = {
+    "per-year-salary": SalaryPeriod.YEAR,
+    "per-month-salary": SalaryPeriod.MONTH,
+    "per-hour-wage": SalaryPeriod.HOUR,
+}
 
 
 @dataclass(frozen=True)

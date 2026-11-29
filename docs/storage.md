@@ -93,8 +93,9 @@ save(records) -> None
 
 ### `vacancies_raw.json` — кеш данных
 
-**Назначение.** Все собранные вакансии **двенадцати источников** (hh, hirify, talanto,
-getmatch, arbeitnow, himalayas, web3, themuse, jobicy, greenhouse, ashby, devitjobs),
+**Назначение.** Все собранные вакансии **шестнадцати источников** (hh, hirify, talanto,
+getmatch, arbeitnow, himalayas, web3, jobicy, greenhouse, ashby, devitjobs, habr, djinni,
+weworkremotely, lever, smartrecruiters),
 после кросс-портального дедупа (`domain/dedup.py`).
 
 **Формат.** Массив записей. Реальная запись (описание вырезано, сниппет обрезан):
@@ -154,7 +155,8 @@ getmatch, arbeitnow, himalayas, web3, themuse, jobicy, greenhouse, ashby, devitj
 - `_enriched: false` — описание ещё не добрано (tldr-заглушка hirify)
 - **id неймспейснуты у всех порталов, кроме hh**: `hirify_749017`, `talanto_<uuid>`,
   `getmatch_<id>`, `arbeitnow_<slug>`, `himalayas_<хвост guid>`, `web3_<id>`,
-  `themuse_<id>`, `jobicy_<id>`, `greenhouse_<id>`, `ashby_<uuid>`, `devitjobs_<_id>`.
+  `jobicy_<id>`, `greenhouse_<id>`, `ashby_<uuid>`, `devitjobs_<_id>`, `habr_<id>`,
+  `djinni_<slug>`, `weworkremotely_<slug>`, `lever_<id>`, `smartrecruiters_<id>`.
   У hh id остаётся числовым как есть — он владелец
   «пространства без префикса», и остальные с ним не сталкиваются. Префикс проставляет
   ACL источника в `vid=` при вызове `build_vacancy`, а не хранилище
@@ -173,7 +175,8 @@ getmatch, arbeitnow, himalayas, web3, themuse, jobicy, greenhouse, ashby, devitj
   "cities": ["1", "2", "3", "..."],
   "queries": ["разработчик", "программист", "software engineer", "..."],
   "sources": ["hh", "hirify", "talanto", "getmatch", "arbeitnow", "himalayas", "web3",
-              "themuse", "jobicy", "greenhouse", "ashby", "devitjobs"],
+              "jobicy", "greenhouse", "ashby", "devitjobs", "habr", "djinni",
+              "weworkremotely", "lever", "smartrecruiters"],
   "count": 92730
 }
 ```
@@ -193,6 +196,37 @@ getmatch, arbeitnow, himalayas, web3, themuse, jobicy, greenhouse, ashby, devitj
 отличать «метки нет» от «срез старый» — первое молчит, второе зажигает баннер. Поэтому
 неположительное, строка и `bool` дают `None`, а не 0: ноль — это 01.01.1970, то есть
 вечная тревога вместо честного «не знаю».
+
+---
+
+### `collect_run.json` — отчёт последнего сбора
+
+**Назначение.** Что случилось в последнем прогоне: статус, сохранён ли кеш, какие источники
+деградировали/упали и сколько записей перенесено из прошлого среза. Пишется на КАЖДОМ
+прогоне, включая `skipped` и `failed`.
+
+**Формат** (schema 1, списки обрезаны):
+
+```json
+{
+  "schema": 1,
+  "started_at": "...", "finished_at": "...",
+  "status": "degraded", "force": false, "saved": true, "total": 144360,
+  "cache_before": {"collected_at": 1795966560.25, "count": 144360},
+  "degraded": ["hh"],
+  "sources": {"hh": {"status": "degraded", "fresh": 0, "prior": 20976,
+                     "carried": 20976, "total": 20976, "enriched": 0,
+                     "duration_s": 42.1, "error": null}}
+}
+```
+
+**Пишет.** `storage/run_status.py::save_collect_run` (атомарно). **Читает.**
+`application/collect.py` (база следующего гейта: `fresh + carried`), `/api/health` и баннер
+ленты (`COLLECT_STATUS_PY`).
+
+**Почему так.** Отчёт — носитель отказа в эксплуатации: раньше единственным следом
+деградации была строка в `logs/cron_collect.log`, а `wscript` возвращал 0. Нет файла ->
+потребители ведут себя как до 29.11.2026 (баннер только по возрасту).
 
 ---
 
@@ -545,6 +579,10 @@ marks и журнала. Основной вычитает его ЦЕЛИКОМ
 
 `files.py::load_desc_cache` берёт только записи с `_enriched` **и** непустым описанием:
 tldr-заглушки не должны блокировать будущую дозагрузку.
+
+Разбор `vacancies_raw.json` мемоизирован по `(путь, mtime_ns, размер)`: до 29.11.2026 при
+16 адаптерах один сбор парсил raw на 382 МБ шестнадцать раз. Кеш живёт в процессе и
+инвалидируется после `repo.save()`; SQLite/отдельная БД для этого пока не нужны.
 
 ## Полнотекстовый поиск (Postgres)
 

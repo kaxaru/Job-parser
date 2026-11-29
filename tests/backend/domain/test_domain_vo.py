@@ -55,6 +55,31 @@ def test_schedule_from_talanto_is_lenient_parser(raw, expected):
     assert Schedule.from_talanto(raw) is expected
 
 
+@pytest.mark.parametrize("raw, expected", [
+    ("remote", Schedule.REMOTE),
+    ("hybrid", Schedule.HYBRID),
+    ("on-site", Schedule.OFFICE),
+    ("onsite", Schedule.OFFICE),
+    ("unspecified", Schedule.OFFICE),
+    ("Remote", Schedule.REMOTE),              # регистр — шум доставки
+    ("garbage", Schedule.OFFICE),             # неизвестное -> офис, строгий контракт
+    ("", Schedule.OFFICE),
+    (None, Schedule.OFFICE),
+])
+def test_schedule_from_lever_is_strict_parser(raw, expected):
+    assert Schedule.from_lever(raw) is expected
+
+
+@pytest.mark.parametrize("remote, hybrid, expected", [
+    (True, False, Schedule.REMOTE),
+    (False, True, Schedule.HYBRID),
+    (True, True, Schedule.HYBRID),            # гибрид важнее: требуется офис
+    (False, False, Schedule.OFFICE),
+])
+def test_schedule_from_smartrecruiters_uses_location_flags(remote, hybrid, expected):
+    assert Schedule.from_smartrecruiters(remote=remote, hybrid=hybrid) is expected
+
+
 @pytest.mark.parametrize("schedule, expected", [
     (Schedule.REMOTE, True),
     (Schedule.HYBRID, True),      # гибрид — удалёнкоподобен, решение 08.08.2026

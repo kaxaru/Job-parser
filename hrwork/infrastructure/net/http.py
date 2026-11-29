@@ -8,11 +8,15 @@
 
 Ретрай-цикл с бэкоффом и валидацию контента делают вызывающие, но САМ ЦИКЛ живёт здесь:
 `fetch_bytes_retry`/`fetch_json_retry` — единственная его реализация. До 23.09.2026 он был
-скопирован девять раз (`sources/{arbeitnow,getmatch,hirify,jobicy,talanto,themuse,web3career}`,
-`devitjobs.py`, `ats.py`), и политику, поправленную в одном адаптере, остальные восемь
+скопирован (`sources/{arbeitnow,getmatch,hirify,jobicy,talanto,web3career}`,
+`devitjobs.py`, `ats.py`), и политику, поправленную в одном адаптере, остальные
 продолжали работать по старой — то есть под троттлингом портал отдавал усечённый срез, а
 санити-гейт сбора морозил кеш ВСЕХ порталов (аудит 22.09.2026, §3.1). Числа попыток и пауз
 у порталов РАЗНЫЕ и остаются разными — они и есть параметр `RetryPolicy`.
+
+`doh_url` — точечный обход сломанного системного резолвера (`curl --doh-url`). Сейчас нужен
+только getmatch: 29.11.2026 локальный DNS перестал отвечать на getmatch.ru, тогда как через
+DoH портал отдаёт 200.
 
 Контракт у обоих бэкендов ОДИН: не-200, пустое тело или сбой -> None, редиректы следуются.
 Разъезд здесь стоит дорого: под curl (боевой дефолт) 429/503 с телом возвращались как успех,
@@ -75,12 +79,20 @@ def _get_client() -> Any:
 
 
 async def fetch_bytes(url: str, *, headers: dict[str, Any] | None = None, proxy: str | None = None,
-                      max_time: int = CURL_MAX_TIME) -> bytes | None:
+                      max_time: int = CURL_MAX_TIME,
+                      doh_url: str | None = None,
+                      cookie: str | None = None) -> bytes | None:
     """GET url -> сырые bytes (или None при сбое / не-200 / пустом ответе). headers/proxy —
-    структурно (бэкенд сам переведёт). Проксированный запрос под httpx-флагом идёт через curl."""
-    if _BACKEND == "httpx" and proxy is None:
-        return await _httpx_fetch(url, headers, max_time)
-    return await _curl_fetch(url, headers, proxy, max_time)
+    структурно (бэкенд сам переведёт). Проксированный запрос под httpx-флагом идёт через curl.
+
+    `doh_url` заставляет curl резолвить имя через DoH и требует curl-бэкенда: у httpx такой
+    ручки нет, поэтому запрос с DoH уходит в curl даже при HTTP_BACKEND=httpx.
+
+    `cookie` — строка `name=value; …` (сессия hh.ru). Под curl она уходит в конфиг на stdin,
+    а не в argv: куки — такой же секрет, как пароль прокси."""
+    if _BACKEND == "httpx" and proxy is None and not doh_url:
+        return await _httpx_fetch(url, headers, max_time, cookie)
+    return await _curl_fetch(url, headers, proxy, max_time, doh_url, cookie)
 
 
 @dataclass(frozen=True)
@@ -95,7 +107,7 @@ class RetryPolicy:
     backoff_max: float
 
 
-#: Лёгкие публичные JSON-API (arbeitnow, jobicy, themuse, web3.career) и борды ATS: короткий
+#: Лёгкие публичные JSON-API (arbeitnow, jobicy, web3.career) и борды ATS: короткий
 #: бэкофф 1 -> 2 -> 4 с — портал либо отвечает сразу, либо лежит.
 RETRY_STANDARD = RetryPolicy(attempts=3, backoff_start=1.0, backoff_max=8.0)
 #: Крупные агрегаторы (hirify, getmatch, talanto): четыре попытки и потолок паузы 10 с —
@@ -132,7 +144,8 @@ async def _retry(attempt: Callable[[], Awaitable[T | None]], policy: RetryPolicy
 
 async def fetch_bytes_retry(url: str, *, headers: dict[str, Any] | None = None,
                             proxy: str | None = None, max_time: int = CURL_MAX_TIME,
-                            policy: RetryPolicy,
+                            policy: RetryPolicy, doh_url: str | None = None,
+                            cookie: str | None = None,
                             on_empty: EmptyAttemptHook | None = None) -> bytes | None:
     """GET url с ретраями транспорта -> сырые bytes либо None после всех попыток.
 
@@ -140,14 +153,16 @@ async def fetch_bytes_retry(url: str, *, headers: dict[str, Any] | None = None,
     повод ретраить, он логируется как своя ошибка схемы).
     """
     async def _try() -> bytes | None:
-        return await fetch_bytes(url, headers=headers, proxy=proxy, max_time=max_time)
+        return await fetch_bytes(url, headers=headers, proxy=proxy, max_time=max_time,
+                                 doh_url=doh_url, cookie=cookie)
 
     return await _retry(_try, policy, on_empty)
 
 
 async def fetch_json_retry(url: str, *, headers: dict[str, Any] | None = None,
                            proxy: str | None = None, max_time: int = CURL_MAX_TIME,
-                           policy: RetryPolicy,
+                           policy: RetryPolicy, doh_url: str | None = None,
+                           cookie: str | None = None,
                            parse: Callable[[Any], Any] | None = None,
                            log_context: str = "") -> Any | None:
     """GET url с ретраями транспорта -> разобранный JSON (либо None после всех попыток).
@@ -165,7 +180,8 @@ async def fetch_json_retry(url: str, *, headers: dict[str, Any] | None = None,
     на ~20k запросов прогона одна общая строка была бы бесполезной.
     """
     async def _try() -> Any | None:
-        out = await fetch_bytes(url, headers=headers, proxy=proxy, max_time=max_time)
+        out = await fetch_bytes(url, headers=headers, proxy=proxy, max_time=max_time,
+                                doh_url=doh_url, cookie=cookie)
         if not out:
             return None
         try:
@@ -199,7 +215,7 @@ def _proxy_config(proxy: str) -> bytes:
     """Строка curl-конфига с прокси: уходит в stdin (`--config -`), а не в argv.
 
     В `socks5://user:pass@host:port` лежит пароль, а argv любого процесса читает любой
-    процесс пользователя (`Get-CimInstance Win32_Process`) — `mask_proxy()` закрывает
+    процесс пользователя (`Get-CimInstance Win32_Process`); `mask_proxy()` закрывает
     только лог. Альтернатива `ALL_PROXY` отвергнута: окружение процесса тоже читается
     и вдобавок НАСЛЕДУЕТСЯ потомками, а stdin живёт ровно один запрос.
     Экранирование — по правилам curl-конфига: внутри кавычек значимы `\\` и `"`.
@@ -208,12 +224,30 @@ def _proxy_config(proxy: str) -> bytes:
     return f'proxy = "{escaped}"\n'.encode()
 
 
+def _curl_config(proxy: str | None, cookie: str | None) -> bytes | None:
+    """Конфиг curl на stdin: прокси и/или куки. None — оба пусты.
+
+    Cookie — сессия hh.ru, поэтому она не должна попасть в argv (та же причина, что у
+    пароля прокси). `header = "Cookie: …"` — синтаксис curl-конфига, а не argv-флага.
+    """
+    parts: list[bytes] = []
+    if proxy:
+        parts.append(_proxy_config(proxy))
+    if cookie:
+        escaped = cookie.replace("\\", "\\\\").replace('"', '\\"')
+        parts.append(f'header = "Cookie: {escaped}"\n'.encode())
+    return b"".join(parts) or None
+
+
 async def _curl_fetch(url: str, headers: dict[str, Any] | None, proxy: str | None,
-                      max_time: int) -> bytes | None:
+                      max_time: int, doh_url: str | None = None,
+                      cookie: str | None = None) -> bytes | None:
     args = [CURL, "-s", "--compressed", "-L", "--max-time", str(max_time), "-w", _STATUS_FMT]
+    if doh_url:
+        args += ["--doh-url", doh_url]
     for k, v in (headers or {}).items():
         args += (["-A", v] if k.lower() == "user-agent" else ["-H", f"{k}: {v}"])
-    cfg = _proxy_config(proxy) if proxy else None
+    cfg = _curl_config(proxy, cookie)
     if cfg is not None:
         args += ["--config", "-"]
     # `--` обязателен: url приходит и из выдачи портала (getmatch.py::_normalize), а
@@ -237,9 +271,12 @@ async def _curl_fetch(url: str, headers: dict[str, Any] | None, proxy: str | Non
 
 
 async def _httpx_fetch(url: str, headers: dict[str, Any] | None,
-                       max_time: int) -> bytes | None:
+                       max_time: int, cookie: str | None = None) -> bytes | None:
+    merged = dict(headers or {})
+    if cookie:
+        merged["Cookie"] = cookie
     try:
-        r = await _get_client().get(url, headers=headers or {}, timeout=max_time)
+        r = await _get_client().get(url, headers=merged, timeout=max_time)
     except Exception:
         return None
     if r.status_code != 200 or not r.content:

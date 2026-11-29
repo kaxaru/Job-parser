@@ -123,6 +123,21 @@ def test_grade_absent_without_card():
     assert _normalize(ITEM).vacancy.experience is None
 
 
+def test_requests_resolve_getmatch_via_doh(monkeypatch):
+    """29.11.2026 системный DNS перестал отвечать на getmatch.ru, а через DoH — 200.
+    Адаптер обязан передать doh_url в транспорт, иначе сбор снова опустеет."""
+    seen: list[dict[str, object]] = []
+
+    async def fake_fetch(_url: str, **kw: object) -> dict[str, object]:
+        seen.append(kw)
+        return {"meta": {"total": 0}, "offers": []}
+
+    monkeypatch.setattr("hrwork.infrastructure.sources.getmatch.fetch_json_retry", fake_fetch)
+    payload = asyncio.run(GetmatchSource()._get_page(0))
+    assert payload == {"meta": {"total": 0}, "offers": []}
+    assert seen[0]["doh_url"] == CFG.doh_url
+
+
 # ── Грейд на reuse-пути (описание из кеша, сеть не трогаем) ─────────────────────────────
 # РЕГРЕСС 08.08.2026: грейд приходит ТОЛЬКО карточкой, а кеш описаний его не хранил, поэтому
 # со второго дня все переиспользованные записи getmatch шли с experience=None — 13 дней из 14
@@ -304,6 +319,25 @@ def test_collect_takes_the_grade_from_cache_without_touching_the_card(monkeypatc
     out = asyncio.run(src.collect())
     assert [(r.vacancy.id, r.vacancy.experience.hh_id) for r in out] == \
            [("getmatch_35091", "between3And6")]
+
+
+def test_collect_failed_refetch_keeps_stale_description_and_grade(monkeypatch):
+    """Карточка не отдалась -> протухшее описание И грейд этой версии не стираем."""
+    from datetime import datetime, timedelta, timezone
+    old = (datetime.now(tz=timezone.utc) - timedelta(days=20)).isoformat()
+    pages = {0: {"meta": {"total": 1}, "offers": [ITEM]}}
+    hit = {"sig": ITEM["published_at"], "description_html": "<p>из кеша</p>",
+           "requirement": "", "at": old, "experience_id": "between3And6"}
+    src = _src(monkeypatch, pages, cache={"getmatch_35091": hit})
+
+    async def broken(vid):
+        return None
+
+    monkeypatch.setattr(src, "_get_one", broken)
+    out = asyncio.run(src.collect())
+    r = out[0]
+    assert (r.description_html, r.enriched, r.vacancy.experience.hh_id, r.enriched_at) == (
+        "<p>из кеша</p>", True, "between3And6", old)
 
 
 # Изоляция кривой карточки (`test_one_broken_card_does_not_kill_the_source`) проверяется

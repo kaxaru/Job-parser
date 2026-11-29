@@ -63,6 +63,7 @@ def test_path_strips_query_and_trailing_slash(raw, expected):
     (server._API_STATUSES, _Handler._statuses_get),
     (server._API_APPLIED,  _Handler._applied_get),
     (server._API_CHATS,    _Handler._chats_get),
+    (server._API_HEALTH,   _Handler._health_get),
     (server._API_SEARCH,   _Handler._search),
     ("/search",            _Handler._search_page),
     ("/search.html",       _Handler._search_page),
@@ -91,6 +92,135 @@ def test_unknown_get_path_falls_through_to_static():
     h._serve_static = lambda: called.append(True)
     h.do_GET()
     assert called == [True]
+
+
+# ────────────── /api/health: отчёт последнего сбора (29.11.2026) ──────────────
+# Отчёт `data/collect_run.json` (schema 1) — единственный способ увидеть, что сбор
+# отработал НЕПОЛНО, не открывая logs/cron_collect.log. Хендлер обязан отвечать и без
+# файла: кеш мог собраться версией без отчёта, и это не ошибка.
+#
+# Метка кеша и «сейчас» фиксированы: 1_770_878_400.0 = 2026-02-12 06:40 UTC, «сейчас» —
+# на 5 ч позже, поэтому cache_age_hours считается В СЕРВЕРЕ литералом 5.0.
+
+_COLLECTED = 1_770_878_400.0
+_NOW = _COLLECTED + 5 * 3600
+_HEALTH_REPORT = {
+    "schema": 1,
+    "started_at": "2026-11-29T10:00:00+00:00",
+    "finished_at": "2026-11-29T10:03:00+00:00",
+    "status": "degraded",
+    "force": False,
+    "saved": True,
+    "total": 144360,
+    "cache_before": {"collected_at": _COLLECTED, "count": 144000},
+    "degraded": ["hh"],
+    "sources": {
+        "hh": {"status": "degraded", "fresh": 20976, "prior": 20976, "carried": 0,
+               "total": 20976, "enriched": 20976, "duration_s": 123.4,
+               "error": "Timeout 30s"},
+    },
+}
+
+
+def _health(tmp_path, monkeypatch, report=None, collected=_COLLECTED):
+    """`GET /api/health` -> (код, разобранный JSON). Отчёт — файлом на диске, как в жизни."""
+    if report is not None:
+        (tmp_path / "collect_run.json").write_text(json.dumps(report), encoding="utf-8")
+    monkeypatch.setattr(server, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server, "collected_at", lambda: collected)
+    monkeypatch.setattr(server.time, "time", lambda: _NOW)
+    r = _bare_handler(path=server._API_HEALTH)._health_get()
+    return r.status, json.loads(r.body)
+
+
+def test_health_without_report_answers_unknown_and_keeps_age_only(tmp_path, monkeypatch):
+    """Отчёта нет -> 200 со `status: unknown`, но возраст кеша всё равно считается.
+
+    Это состояние file://-сборки и кеша от версии без отчёта; отвечать 404 значило бы
+    «сервер сломан», хотя живёт он нормально, просто отчёта никто не писал."""
+    status, body = _health(tmp_path, monkeypatch)
+    assert status == 200
+    assert body == {
+        "status": "unknown",
+        "finished_at": None,
+        "collected_at": _COLLECTED,
+        "cache_age_hours": 5.0,
+        "total": None,
+        "saved": None,
+        "degraded": [],
+        "sources": {},
+        "last_error": None,
+    }
+
+
+def test_health_reports_degraded_source_without_log(tmp_path, monkeypatch):
+    """Деградировавший источник виден полем `sources`, а ошибка — и там, и в `last_error`.
+
+    Ровно ради этого маршрут и заведён: `cron_collect.log` — не интерфейс, а источник
+    потери (himalayas 1913 против 26148 в базе) нашли через сутки по остановившимся откликам."""
+    status, body = _health(tmp_path, monkeypatch, report=_HEALTH_REPORT)
+    assert status == 200
+    assert body == {
+        "status": "degraded",
+        "finished_at": "2026-11-29T10:03:00+00:00",
+        "collected_at": _COLLECTED,
+        "cache_age_hours": 5.0,
+        "total": 144360,
+        "saved": True,
+        "degraded": ["hh"],
+        "sources": {"hh": {"status": "degraded", "fresh": 20976, "prior": 20976,
+                           "carried": 0, "total": 20976, "enriched": 20976,
+                           "duration_s": 123.4, "error": "Timeout 30s"}},
+        "last_error": "Timeout 30s",
+    }
+
+
+def test_health_failed_run_is_a_value_inside_200(tmp_path, monkeypatch):
+    """Сбой сбора -> HTTP 200 и `status: failed`. Код ответа говорит о транспорте, а не
+    о здоровье данных: иначе мониторинг путал бы «сбор упал» с «сервер лёг»."""
+    status, body = _health(tmp_path, monkeypatch,
+                           report={**_HEALTH_REPORT, "status": "failed", "saved": False})
+    assert status == 200
+    assert (body["status"], body["saved"]) == ("failed", False)
+
+
+def test_health_cache_age_absent_without_collected_mark(tmp_path, monkeypatch):
+    # Метки кеша нет (кеш от версии без неё) -> null, а не 1970 год в часах.
+    _, body = _health(tmp_path, monkeypatch, collected=None)
+    assert (body["collected_at"], body["cache_age_hours"]) == (None, None)
+
+
+def test_health_with_corrupt_report_falls_back_to_unknown(tmp_path, monkeypatch):
+    """Битый JSON (оборванная запись) не роняет маршрут: read_json_or отдаёт {}."""
+    (tmp_path / "collect_run.json").write_text('{"status": "ok"', encoding="utf-8")
+    monkeypatch.setattr(server, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server, "collected_at", lambda: _COLLECTED)
+    monkeypatch.setattr(server.time, "time", lambda: _NOW)
+    r = _bare_handler(path=server._API_HEALTH)._health_get()
+    assert (r.status, json.loads(r.body)["status"]) == (200, "unknown")
+
+
+def test_health_does_not_expose_undocumented_fields(tmp_path, monkeypatch):
+    """Наружу уходят только документированные поля.
+
+    В отчёт когда-нибудь положат URL с токеном или путь профиля; маршрут — это ещё одна
+    дверь в тот же `data/`, и она не должна раздавать файл целиком (класс дефекта
+    `_ALLOWED_STATIC`, аудит 08.08.2026)."""
+    report = {
+        **_HEALTH_REPORT,
+        "cookies": "SESSION=SECRET-COOKIE",
+        "access_token": "SECRET-TOKEN",
+        "sources": {"hh": {**_HEALTH_REPORT["sources"]["hh"],
+                           "cookie_header": "SECRET-SOURCE-COOKIE"}},
+    }
+    r = _bare_handler(path=server._API_HEALTH)
+    monkeypatch.setattr(server, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server, "collected_at", lambda: _COLLECTED)
+    monkeypatch.setattr(server.time, "time", lambda: _NOW)
+    (tmp_path / "collect_run.json").write_text(json.dumps(report), encoding="utf-8")
+    body = r._health_get().body.decode("utf-8")
+    assert "SECRET" not in body
+    assert ({"cookies", "access_token", "cookie_header"} & set(json.loads(body))) == set()
 
 
 def test_unknown_post_path_returns_404():
@@ -253,7 +383,7 @@ def test_search_page_options_cover_every_configured_source():
     """`<select id="source">` знает ВСЕ источники из `config.SOURCES`, а не четыре руками.
 
     До 23.09.2026 список был захардкожен (hh/hirify/talanto/getmatch): himalayas/web3/
-    arbeitnow/themuse/jobicy фильтровались API, но не UI — вакансии в выдаче есть, отобрать
+    arbeitnow/jobicy фильтровались API, но не UI — вакансии в выдаче есть, отобрать
     нельзя. Риск: пользователь ищет по четырём порталам, думая, что по всем."""
     body = _bare_handler()._search_page().body.decode("utf-8")
     assert server._SOURCE_OPTIONS_MARK not in body        # маркер заменён, а не оставлен как есть
@@ -301,6 +431,12 @@ def test_non_object_marks_body_rejected_with_400():
     # marks — это карта {id: status}; массив/скаляр отвергается (не затираем marks.json мусором).
     h = _bare_handler(command="POST", headers={"Content-Length": "7"}, body=b"[1,2,3]")
     assert h._marks_post() == Resp(400, b"expected object")
+
+
+def test_non_object_apply_body_rejected_with_400():
+    # /api/apply ждёт объект; массив не должен доезжать до воркера как AttributeError -> 500.
+    h = _bare_handler(command="POST", headers={"Content-Length": "7"}, body=b"[1,2,3]")
+    assert h._apply_post().status == 400
 
 
 def test_bad_json_marks_body_rejected_with_400():

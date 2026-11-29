@@ -378,6 +378,32 @@ def test_stale_description_survives_when_the_enrich_budget_is_spent(monkeypatch)
     assert by["hirify_1"].enriched_at == old                  # метка не обнуляется: обновим позже
 
 
+def test_failed_refetch_keeps_the_stale_description(monkeypatch):
+    """Пере-обогащение протухшей карточки не удалось -> старое описание не стираем."""
+    from datetime import datetime, timedelta, timezone
+    old = (datetime.now(tz=timezone.utc) - timedelta(days=20)).isoformat()
+    item = {"id": 1, "slug": "a", "title": "A", "updated_at": "2026-07-01T00:00:00Z",
+            "created_at": "2026-07-01T00:00:00Z", "grades": [], "work_format": [],
+            "tldr": "tldr A"}
+    monkeypatch.setattr(hirify, "CFG", HirifyCfg(enrich_max=1))
+
+    async def fake_page(page):
+        return {"data": [item], "last_page": 1, "total": 1, "per_page": 1}
+
+    async def broken(slug):
+        return None
+
+    src = HirifySource()
+    monkeypatch.setattr(src, "_get_page", fake_page)
+    monkeypatch.setattr(src, "_get_one", broken)
+    monkeypatch.setattr(storage, "load_desc_cache", lambda: {
+        "hirify_1": _stale_hit("<p>old A</p>", old)})
+
+    out = asyncio.run(src.collect())
+    assert (out[0].description_html, out[0].enriched, out[0].enriched_at) == (
+        "<p>old A</p>", True, old)
+
+
 def test_never_enriched_card_gets_the_budget_before_the_stale_one(monkeypatch):
     # Арифметика: 18k вакансий при бюджете 600/день и жизни записи 14 дней. Если бюджет
     # съедает экспирация, никогда-не-обогащённый хвост не доходит до enrich НИКОГДА.

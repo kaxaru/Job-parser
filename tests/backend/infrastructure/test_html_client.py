@@ -1,10 +1,13 @@
 """Тесты дозагрузки карточек HH: сбой сети не затирает описания; инкремент по кешу."""
 import asyncio
 
+import pytest
+
 from hrwork.domain.employment import Employment
 from hrwork.domain.parsing import build_vacancy
 from hrwork.domain.schedule import Schedule
 from hrwork.infrastructure import storage
+from hrwork.infrastructure.sources import hh
 from hrwork.infrastructure.sources.hh import (
     HHHtmlClient,
     _rebuild_techs,
@@ -33,6 +36,68 @@ def test_enrich_failure_keeps_existing(monkeypatch):
     asyncio.run(client._enrich(rec))
     assert rec.requirement == "старый текст"
     assert rec.description_html == "<p>старое описание</p>"
+
+
+@pytest.mark.parametrize("state, expected", [
+    # 29.11.2026: текущая схема HH — данные карточки вложены в vacancyFull.vacancy,
+    # keySkills — плоский список. Старый путь давал пустоту на каждой карточке.
+    ({"vacancyView": {"vacancyFull": {"vacancy": {
+        "description": "<p>fresh</p>", "keySkills": ["Python", "Django"]}}}},
+     ("Python Django fresh", "<p>fresh</p>")),
+    # Прежняя схема: то же тело лежало прямо в vacancyView, keySkills — словарём.
+    ({"vacancyView": {"description": "<p>old</p>",
+                      "keySkills": {"keySkill": ["Go"]}}},
+     ("Go old", "<p>old</p>")),
+])
+def test_fetch_detail_reads_both_state_schemas(monkeypatch, state, expected):
+    client = HHHtmlClient()
+
+    async def fake_state(url):
+        return state
+
+    monkeypatch.setattr(client, "_get_state", fake_state)
+    monkeypatch.setattr(hh, "PAGE_DELAY", 0)
+    assert asyncio.run(client._fetch_detail("1")) == expected
+
+
+def test_client_sends_session_cookie(monkeypatch):
+    """29.11.2026: без кук `/vacancy/<id>` отдаёт DDoS-Guard, enrich получал 0 описаний.
+    Куки читаются из hh_state.json и уходят в транспорт, а не теряются в адаптере."""
+    monkeypatch.setattr(hh, "read_json_or", lambda *_a, **_kw: {
+        "cookies": [{"name": "sid", "value": "secret", "domain": ".hh.ru"}]})
+    client = HHHtmlClient()
+    assert client._cookie == "sid=secret"
+    seen: dict[str, object] = {}
+
+    async def fake_fetch(url, **kw):
+        seen.update(kw)
+        return b"html"
+
+    monkeypatch.setattr(hh, "fetch_bytes", fake_fetch)
+    assert asyncio.run(client._curl("https://hh.ru/vacancy/1")) == "html"
+    assert seen["cookie"] == "sid=secret"
+
+
+def test_enrich_stops_after_consecutive_empty(monkeypatch):
+    """Если сессия/доступ сломаны, 20k карточек × ретраи — 45 минут впустую.
+    После N подряд пустых enrich обязан остановиться и оставить ERROR в логе."""
+    client = HHHtmlClient()
+    calls: list[str] = []
+
+    async def fail(vac_id):
+        calls.append(vac_id)
+        return "", ""
+
+    monkeypatch.setattr(client, "_fetch_detail", fail)
+    monkeypatch.setattr(storage, "load_desc_cache", lambda: {})
+    monkeypatch.setattr(hh, "CONCURRENCY", 1)
+    monkeypatch.setattr(hh, "HH_ENRICH_BATCH_MULT", 1)
+    monkeypatch.setattr(hh, "CFG", hh.HhCfg(enrich_stop_after_empty=5))
+    records = [_rec(vid=str(i), req="", desc="") for i in range(20)]
+
+    asyncio.run(client.run_enrich(records))
+    assert len(calls) == 5
+    assert "5 карточек подряд без описания" in (client.enrich_error or "")
 
 
 def test_enrich_success_overwrites(monkeypatch):

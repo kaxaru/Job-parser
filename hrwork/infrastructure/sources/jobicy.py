@@ -32,7 +32,7 @@ from hrwork.infrastructure.storage import VacancyRecord
 
 from .base import Source, it_only, normalize_each, register_source
 from .hh import BROWSER_UA
-from .text import iso_to_iso
+from .text import SNIPPET_MAX, iso_to_iso
 
 SITE = "https://jobicy.com"
 API = f"{SITE}/api/v2/remote-jobs"
@@ -100,7 +100,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
         source="jobicy",
     )
     return VacancyRecord(vacancy=vac, url=str(it.get("url") or ""),
-                         description_html=desc, requirement=excerpt or desc[:600],
+                         description_html=desc, requirement=excerpt or desc[:SNIPPET_MAX],
                          sig=_sig(it), enriched=bool(desc), enriched_at=None)
 
 

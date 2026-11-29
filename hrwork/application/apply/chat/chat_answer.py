@@ -210,7 +210,9 @@ def _practice_answer(question: str, ans: dict[str, Any], lang: str) -> tuple[str
         try:
             if not re.search(p.get("q") or r"(?!)", question, re.I):
                 continue
-        except re.error:
+        except (re.error, TypeError):
+            # Кривой regex в профиле пропускаем, а не роняем прогон. TypeError — это `q`
+            # не строкой (дрейф профиля), а не «вопрос не совпал».
             continue
         text = p.get("a") if lang == RU else p.get("a_en")
         if isinstance(text, str) and text.strip():

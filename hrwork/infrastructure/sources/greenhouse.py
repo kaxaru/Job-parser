@@ -40,7 +40,7 @@ from hrwork.infrastructure.storage import VacancyRecord
 
 from .ats import board_jobs, collect_boards
 from .base import Source, it_only, normalize_each, register_source
-from .text import strip_html
+from .text import SNIPPET_MAX, strip_html
 
 SITE = "https://boards-api.greenhouse.io"
 API = f"{SITE}/v1/boards"
@@ -113,7 +113,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
         source="greenhouse",
     )
     return VacancyRecord(vacancy=vac, url=str(it.get("absolute_url") or ""),
-                         description_html=desc, requirement=desc[:600],
+                         description_html=desc, requirement=desc[:SNIPPET_MAX],
                          sig=_sig(it), enriched=bool(desc), enriched_at=None)
 
 

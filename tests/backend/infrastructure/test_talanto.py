@@ -73,7 +73,7 @@ def test_normalize_schedule_mapping(remote_type, hh_code):
 
 # Грейд маппит ДОМЕН (Experience.from_grades), у адаптера своей таблицы больше нет.
 # АУДИТ 07.08.2026: копия в talanto расходилась с доменом — «junior» она клала в
-# «Без опыта», тогда как на hirify/getmatch/himalayas/jobicy/themuse тот же junior давал
+# «Без опыта», тогда как на hirify/getmatch/himalayas/jobicy тот же junior давал
 # «1–3 года». Прежнее ожидание ("junior", "noExperience") фиксировало этот баг как
 # требование. Правильное значение берётся из домена, а не из бывшего поведения адаптера.
 @pytest.mark.parametrize("level, exp", [
@@ -267,10 +267,9 @@ def test_collect_refuses_a_truncated_list_instead_of_returning_it(monkeypatch):
 # целиком и никогда-не-обогащённый хвост не доходит до /jobs/{id} никогда.
 #
 # Сам механизм бюджета (протухшее описание переживает прогон, никогда-не-обогащённая карточка
-# идёт в бюджет первой, чужая версия не переиспользуется) проверяется В ОДНОМ месте —
-# `test_hirify.py`: это одна и та же схема `reuse/todo/stale/tail`, скопированная в talanto
-# (аудит 22.09.2026, §6 «дубли сценариев между файлами адаптеров»). Здесь остаётся то, чего
-# у hirify нет: путь не-IT тайтла, который карточку не тянет, но из выдачи исчезать не должен.
+# идёт в бюджет первой, чужая версия не переиспользуется) живёт в `sources/enrich.py` и
+# проверяется В ОДНОМ месте — `test_hirify.py`. Здесь остаётся то, чего у hirify нет: путь
+# не-IT тайтла, который карточку не тянет, но из выдачи исчезать не должен.
 
 #: мета-шапка карточки без первоисточника: только грейд и портал. Эмодзи записаны escape'ами
 #: намеренно: консоль проекта в cp1251, и упавший тест иначе печатается ошибкой кодека.
@@ -336,3 +335,26 @@ def test_non_it_vacancy_without_a_cached_description_still_reaches_the_slice(mon
 
     assert fetched == []
     assert by["talanto_courier"].description_html == BARE_HEADER
+
+
+def test_failed_refetch_keeps_the_stale_description(monkeypatch):
+    """Пере-обогащение протухшей карточки не удалось -> старое описание не стираем."""
+    monkeypatch.setattr(talanto, "CFG", TalantoCfg(enrich_max=1))
+    items = [_card("a")]
+    old = _old_at()
+
+    async def fake_page(offset):
+        return {"items": items, "total": 1} if offset == 0 else None
+
+    async def broken(vid):
+        return None
+
+    src = TalantoSource()
+    monkeypatch.setattr(src, "_get_page", fake_page)
+    monkeypatch.setattr(src, "_get_one", broken)
+    monkeypatch.setattr(storage, "load_desc_cache", lambda: {
+        "talanto_a": _stale_hit("<p>old A</p>", old)})
+
+    out = asyncio.run(src.collect())
+    assert (out[0].description_html, out[0].enriched, out[0].enriched_at) == (
+        "<p>old A</p>", True, old)

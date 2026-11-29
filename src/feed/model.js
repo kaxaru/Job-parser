@@ -332,8 +332,10 @@ export const isBotInterview = c => !!c && c.kind === BOT_INTERVIEW;
 const PORTAL_SITES = (typeof PORTAL_SITES_PY !== 'undefined' && PORTAL_SITES_PY) || {
   hh: 'hh.ru', hirify: 'hirify.me', talanto: 'talanto.work', getmatch: 'getmatch.ru',
   arbeitnow: 'arbeitnow.com', himalayas: 'himalayas.app', web3: 'web3.career',
-  themuse: 'themuse.com', jobicy: 'jobicy.com',
+  jobicy: 'jobicy.com',
   greenhouse: 'greenhouse.io', ashby: 'ashbyhq.com', devitjobs: 'devitjobs.uk',
+  habr: 'career.habr.com', djinni: 'djinni.co', weworkremotely: 'weworkremotely.com',
+  lever: 'lever.co', smartrecruiters: 'smartrecruiters.com',
 };
 export function portalSite(source) {
   const s = source || 'hh';
@@ -396,6 +398,65 @@ export function staleAge(collectedAt, staleHours, nowMs = Date.now()) {
 
 /* То же на инжектированных константах — точка вызова для main.js. */
 export const staleNow = (nowMs = Date.now()) => staleAge(COLLECTED_AT, STALE_HOURS, nowMs);
+
+/* ── Отчёт сбора: неполные данные ───────────────────────────────────────────────
+   Возраст среза ловит ОДИН вид молчаливого отказа — «сбор не доехал до кеша». Второй вид
+   им не ловится: кеш записан, метка свежая, но один-два портала отдали огрызок или упали,
+   и их вакансии ПЕРЕНЕСЕНЫ из прошлого среза (`carried`). Санити-гейт такой прогон
+   пропускает (если потеря не вдвое), и до 29.11.2026 это было видно только в
+   logs/cron_collect.log. Отчёт `data/collect_run.json` (schema 1) приезжает мостом
+   `COLLECT_STATUS_PY`; отчёта нет -> `{}` -> баннер ровно прежний, только про возраст. */
+const COLLECT_STATUS = (typeof COLLECT_STATUS_PY !== 'undefined' && COLLECT_STATUS_PY) || {};
+
+/* Источники, о которых сбор сообщил как о проблемных. Проблема — это НЕ «статус источника
+   отличается от ok»: `disabled` значит «выключен в конфиге», а `skipped` — «кеш был свеж,
+   собирать не пошли»; тревожить из-за них нельзя. Проблема: `degraded`/`failed`, перенос
+   из прошлого среза (`carried > 0`) или непустая ошибка. Имя из `degraded` попадает в
+   список даже без записи в `sources` — отчёт мог не донести детали, но факт потери назвал.
+   Форма элемента — уже доменная для баннера: {name, status, fresh, carried, error}. */
+export function degradedSources(report) {
+  if (!report || typeof report !== 'object') return [];
+  const per = (report.sources && typeof report.sources === 'object') ? report.sources : {};
+  const named = new Set(
+    Array.isArray(report.degraded) ? report.degraded.filter(n => typeof n === 'string') : [],
+  );
+  const out = [];
+  for (const name of [...Object.keys(per), ...named]) {
+    if (out.some(s => s.name === name)) continue;
+    const s = per[name] || {};
+    const status = typeof s.status === 'string' ? s.status : 'unknown';
+    const carried = Number.isFinite(s.carried) ? s.carried : null;
+    const error = (typeof s.error === 'string' && s.error) ? s.error : null;
+    if (!named.has(name) && status !== 'degraded' && status !== 'failed'
+        && !(carried > 0) && !error) continue;
+    out.push({
+      name,
+      status,
+      fresh: Number.isFinite(s.fresh) ? s.fresh : null,
+      carried,
+      error,
+    });
+  }
+  return out;
+}
+
+/* Уведомление для баннера: возраст среза ИЛИ потери сбора. Ни того, ни другого -> null.
+   Возраст остаётся в `hours`/`at` (контракт `staleAge` и `view.js::setStale` не меняются),
+   источники добавляются полем `sources`; `status` — статус прогона из отчёта.
+   Метка/порог — параметрами, как у `staleAge`: тест обязан проверять порог, не подсовывая
+   глобалы в `feed-data.js`. */
+export function collectNotice(nowMs = Date.now(), report = COLLECT_STATUS,
+                              collectedAt = COLLECTED_AT, staleHours = STALE_HOURS) {
+  const age = staleAge(collectedAt, staleHours, nowMs);
+  const sources = degradedSources(report);
+  if (!age && !sources.length) return null;
+  return {
+    hours: age ? age.hours : null,
+    at: age ? age.at : null,
+    status: (report && typeof report.status === 'string') ? report.status : null,
+    sources,
+  };
+}
 
 /* Отклик попадает в календарный диапазон [from, to] (границы — 'YYYY-MM-DD', пустые =
    без границы). Сравниваем ISO-даты как строки — они лексикографически упорядочены. */

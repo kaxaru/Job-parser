@@ -107,6 +107,9 @@ jobs:
       # держался только дисциплиной. Тот же вызов стоит в hooks/pre-commit.
       - run: mypy --config-file mypy.ini
       - run: pytest -q
+      # Герметичная интеграция: живой localhost-сокет, реальный JSON-репозиторий и
+      # collect() на фейковом Source. Внешняя сеть/БД не нужны, поэтому идут в этой же job.
+      - run: pytest -q -m integration
 
   # ── JS-линтер: Biome по клиентским скриптам ленты/дашборда (корень репо) ──
   biome:

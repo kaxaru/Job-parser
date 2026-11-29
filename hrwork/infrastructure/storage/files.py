@@ -3,6 +3,7 @@ import datetime
 import json
 import time
 from collections.abc import Mapping
+from functools import lru_cache
 from typing import Any, TypeGuard
 
 from hrwork.config import (
@@ -32,6 +33,24 @@ def now_iso() -> str:
     return datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
 
 
+def hh_cookies(state: Any) -> dict[str, str]:
+    """{имя: значение} кук домена hh.ru из состояния сессии браузера ({} — если их нет).
+
+    ЕДИНЫЙ разборщик `state["cookies"]`: до 23.09.2026 фильтр по домену был скопирован в
+    `session._cookies_and_xsrf` и `account_session.identity_from_state` (аудит 22.09.2026,
+    §3.2), и правка одного молча расходилась со вторым. 29.11.2026 функция переехала в
+    инфраструктуру: её читает ещё и сбор HH (карточка `vacancy/<id>` без кук отдаёт
+    DDoS-Guard вместо `HH-Lux-InitialState`), а инфраструктуре нельзя импортировать
+    прикладной слой.
+
+    Контракт МЯГКИЙ: `state` — внешний JSON, поэтому что угодно, кроме словаря, даёт {}."""
+    if not isinstance(state, dict):
+        return {}
+    return {str(c["name"]): str(c["value"]) for c in (state.get("cookies") or [])
+            if isinstance(c, dict) and c.get("name")
+            and str(c.get("domain", "")).endswith("hh.ru")}
+
+
 def load_raw() -> list[dict[str, Any]]:
     with open(RAW_FILE, encoding='utf-8') as f:
         items: list[dict[str, Any]] = json.load(f)
@@ -45,7 +64,8 @@ def save_raw(items: list[dict[str, Any]]) -> None:
     save_meta(len(items))
 
 
-def load_desc_cache() -> dict[str, dict[str, Any]]:
+@lru_cache(maxsize=2)
+def _load_desc_cache_for(_path: str, _mtime_ns: int, _size: int) -> dict[str, dict[str, Any]]:
     """Кеш описаний из прошлого сбора: {id: запись}.
 
     Схема записи — {sig, description_html, requirement, at, experience_id}:
@@ -90,6 +110,20 @@ def load_desc_cache() -> dict[str, dict[str, Any]]:
                        'experience_id': (it.get('experience') or {}).get('id') or None}
             for it in prior
             if it.get('_enriched') and it.get('description_html')}
+
+
+def load_desc_cache() -> dict[str, dict[str, Any]]:
+    """Кеш описаний, разобранный ОДИН раз на версию `vacancies_raw.json`.
+
+    До 29.11.2026 каждый источник звал эту функцию независимо: при 16 адаптерах и raw
+    на 382 МБ один сбор парсил файл 16 раз. Ключ кеша — путь + mtime_ns + размер, поэтому
+    после `repo.save()` следующий сбор увидит новый файл. Возвращённый словарь только для
+    чтения: вызывающие (`hh.py::run_enrich`, `sources/enrich.py`) его не мутируют."""
+    try:
+        st = RAW_FILE.stat()
+    except OSError:
+        return {}
+    return _load_desc_cache_for(str(RAW_FILE), st.st_mtime_ns, st.st_size)
 
 
 def cache_hit_matches(hit: dict[str, Any] | None, cur_sig: str) -> TypeGuard[dict[str, Any]]:
@@ -165,6 +199,16 @@ def collected_at() -> float | None:
     if isinstance(ts, bool) or not isinstance(ts, (int, float)) or ts <= 0:
         return None
     return float(ts)
+
+
+def cache_count() -> int | None:
+    """`cache_meta.json::count` — сколько вакансий было в прошлом срезе; нет/битое -> None.
+
+    Отдельная функция, а не чтение `META_FILE` вызывающим: путь принадлежит этому модулю,
+    и тесты подменяют его здесь, а не в оркестраторе."""
+    meta: Any = read_json_or(META_FILE, {})
+    count: Any = meta.get('count') if isinstance(meta, dict) else None
+    return count if isinstance(count, int) and not isinstance(count, bool) else None
 
 
 def load_pre_dedup_counts() -> dict[str, int]:

@@ -45,9 +45,15 @@ from hrwork.config import (
 )
 from hrwork.domain.employment import Employment
 from hrwork.domain.parsing import has_remote, langs_in_title
+from hrwork.domain.salary import Salary
 from hrwork.domain.schedule import REMOTE_LIKE_CODES, Schedule
 from hrwork.infrastructure.net import rates
-from hrwork.infrastructure.storage import MARK_VALUES, collected_at, vacancy_repository
+from hrwork.infrastructure.storage import (
+    MARK_VALUES,
+    collected_at,
+    read_json_or,
+    vacancy_repository,
+)
 
 # ── Санитизация описаний ──────────────────────────────────────────────────────
 # description_html — чужой HTML (контент работодателя со страницы HH), и это
@@ -179,10 +185,10 @@ def _salary_slider_max(mids_rub: list[int]) -> int:
     return max(SALARY_STEP, -(-value // SALARY_STEP) * SALARY_STEP)
 
 
-def _salary_fields(sal: Any) -> dict[str, Any]:
+def _salary_fields(sal: Salary | None) -> dict[str, Any]:
     """Зарплатные поля карточки (JS-имена sal_from/to/mid — забота презентации, не домена).
     None-вилка -> пустые значения; убирает 4× повтор `v.salary.X if v.salary else …` (Demeter)."""
-    if not sal:
+    if sal is None:
         return {"sal_from": None, "sal_to": None, "sal_mid": None, "currency": ""}
     return {"sal_from": sal.frm, "sal_to": sal.to, "sal_mid": sal.mid,
             "currency": sal.currency or ""}
@@ -309,6 +315,9 @@ def build_feed() -> None:
     marks = store.marks()
 
     # 3. feed-data.js — лёгкие карточные данные (грузится <script src>, не inline в HTML)
+    # Отчёт сбора читаем МЯГКО: битый/отсутствующий файл -> {} (read_json_or), а не падение
+    # сборки. Лента обязана собираться и на кеше от версии без отчёта.
+    collect_report: dict[str, Any] = read_json_or(DATA_DIR / "collect_run.json", {})
     data_js = (
         f"const VACANCIES = {json.dumps(records, ensure_ascii=False)};\n"
         f"const SAL_MAX = {sal_max};\n"
@@ -382,6 +391,13 @@ def build_feed() -> None:
         # null -> баннера нет: «не знаю возраст» не повод пугать.
         f"const COLLECTED_AT_PY = {json.dumps(collected_at())};\n"
         f"const STALE_HOURS_PY = {STALE_CACHE_HOURS};\n"
+        # Отчёт последнего прогона сбора (schema 1, см. docs/operations.md). Возраст среза
+        # отвечает лишь «данные старые»; отчёт отвечает «данные НЕПОЛНЫЕ»: санити-гейт мог
+        # пропустить запись кеша с деградировавшим источником (переносится из прошлого
+        # среза), и раньше это было видно только в logs/cron_collect.log. Нет отчёта ->
+        # {} -> баннер остаётся прежним, только про возраст (поведение до 29.11.2026).
+        f"const COLLECT_STATUS_PY = "
+        f"{json.dumps(collect_report, ensure_ascii=False)};\n"
     )
     (DATA_DIR / "feed-data.js").write_text(data_js, encoding="utf-8")
     log.info("feed-data.js сохранён  ({:.1f} МБ)", len(data_js.encode("utf-8")) / 1e6)

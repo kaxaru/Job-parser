@@ -2,13 +2,14 @@
 
 [![CI](https://github.com/kaxaru/Job-parser/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/kaxaru/Job-parser/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-3025%20py%20%2B%20287%20js-success)](docs/testing.md)
+[![Tests](https://img.shields.io/badge/tests-3261%20py%20%2B%20352%20js-success)](docs/testing.md)
 [![Ruff](https://img.shields.io/badge/lint-ruff%20%2B%20biome%20%2B%20mypy%20strict-informational)](ruff.toml)
 
-Агрегатор IT-вакансий с **12 источников** (hh.ru, hirify.me, talanto.work, getmatch.ru,
-arbeitnow.com, himalayas.app, web3.career, themuse.com, jobicy.com, devitjobs.uk плюс
-job-борды работодателей на greenhouse.io и ashbyhq.com): сбор -> аналитика ->
-интерактивный дашборд и лента-CRM с фильтрами под резюме и автооткликами через Playwright.
+Агрегатор IT-вакансий из **16 источников** (hh.ru, hirify.me, talanto.work, getmatch.ru,
+arbeitnow.com, himalayas.app, web3.career, jobicy.com, devitjobs.uk, career.habr.com,
+djinni.co, weworkremotely.com, lever.co, smartrecruiters.com плюс job-борды работодателей
+на greenhouse.io и ashbyhq.com): сбор -> аналитика -> интерактивный дашборд и лента-CRM
+с фильтрами под резюме и автооткликами через Playwright.
 
 Локальная однопользовательская система на Windows. Хранилище — JSON-файлы;
 PostgreSQL нужен только опциональному полнотекстовому поиску.
@@ -40,7 +41,7 @@ ETL (Ports & Adapters) в три хранилища **PostgreSQL / ClickHouse / 
 
 ## Возможности
 
-- **Сбор** — двенадцать источников параллельно, дедуп внутри портала и кросс-портальный.
+- **Сбор** — шестнадцать источников параллельно, дедуп внутри портала и кросс-портальный.
   Санити-гейт не даёт деградированному срезу затереть кеш. Помимо досок объявлений —
   ATS-борды самих работодателей: там вакансий вчетверо больше, чем те же компании
   выкладывают на агрегаторы.
@@ -268,11 +269,11 @@ hr_work/
 │  ├─ config.py          все константы и env
 │  ├─ domain/            ядро: Vacancy, Value Objects, парсинг, классификация
 │  ├─ application/       analyzer · funnel · apply/ (chat · forms · runtime)
-│  ├─ infrastructure/    sources/ (9 порталов) · net · storage · llm · search
+│  ├─ infrastructure/    sources/ (16 порталов) · net · storage · llm · search
 │  └─ presentation/      server.py + views/ (feed · dashboard · charts · reporter)
 ├─ src/feed/             MVVM ES-модули фронта (esbuild -> data/feed.js)
 ├─ templates/            Jinja: feed и dashboard (.j2)
-├─ tests/                backend/ (pytest) + feed/ (node:test)
+├─ tests/                backend/ (pytest) + integration/ (сокет/FS) + feed/ (node:test)
 ├─ tools/                check_venv (гейт pre-commit) · make_screenshots
 ├─ cron/                 обёртки для планировщика Windows
 ├─ observability/        Loki + Promtail + Grafana для крон-логов

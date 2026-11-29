@@ -19,7 +19,7 @@ from typing import Any
 
 from hrwork.config import ACCOUNT_DIR, log
 from hrwork.infrastructure.sources.hh import BROWSER_UA
-from hrwork.infrastructure.storage import read_json_or
+from hrwork.infrastructure.storage import hh_cookies, read_json_or
 
 STATE_FILE = ACCOUNT_DIR / "hh_state.json"   # storage_state браузера (куки сессии), свой у аккаунта
 XSRF_COOKIE = "_xsrf"
@@ -45,23 +45,6 @@ def save_state(ctx: Any) -> None:
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)          # недописанный временный файл не копим
         log.warning("Не удалось сохранить состояние сессии: {}", e)
-
-
-def hh_cookies(state: Any) -> dict[str, str]:
-    """{имя: значение} кук домена hh.ru из состояния сессии браузера ({} — если их нет).
-
-    ЕДИНЫЙ разборщик `state["cookies"]`: до 23.09.2026 фильтр по домену был скопирован в
-    `session._cookies_and_xsrf` и `account_session.identity_from_state` (аудит 22.09.2026,
-    §3.2), и правка одного (напр. суффикс `hh.ru` -> список доменов) молча расходилась со
-    вторым — а расхождение тут стоит либо «сессии нет» на живых куках, либо сверки личности
-    не с тем пользователем HH (необратимые отклики не от того резюме, RFC-004).
-
-    Контракт МЯГКИЙ: `state` — внешний JSON, поэтому что угодно, кроме словаря, даёт {}."""
-    if not isinstance(state, dict):
-        return {}
-    return {str(c["name"]): str(c["value"]) for c in (state.get("cookies") or [])
-            if isinstance(c, dict) and c.get("name")
-            and str(c.get("domain", "")).endswith("hh.ru")}
 
 
 def _cookies_and_xsrf() -> tuple[dict[str, str], str]:
@@ -127,6 +110,6 @@ def state_age_hint() -> str:
     return ts.strftime("%Y-%m-%d %H:%M")
 
 
-__all__ = ["STATE_FILE", "CookieRequestContext", "hh_cookies", "open_client", "save_state",
+__all__ = ["STATE_FILE", "CookieRequestContext", "open_client", "save_state",
            "state_age_hint"]
 
