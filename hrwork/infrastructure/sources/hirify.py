@@ -16,6 +16,7 @@ from hrwork.config import (
     HIRIFY_ENRICH_MAX,
     HIRIFY_PAGE_CONCURRENCY,
     HIRIFY_PARAMS,
+    HIRIFY_PER_PAGE,
     log,
 )
 from hrwork.domain.experience import Experience
@@ -24,7 +25,12 @@ from hrwork.domain.parsing import build_vacancy
 from hrwork.domain.salary import Salary, SalaryPeriod
 from hrwork.domain.schedule import Schedule
 from hrwork.infrastructure import storage
-from hrwork.infrastructure.net.http import RETRY_PATIENT, RetryPolicy, fetch_json_retry
+from hrwork.infrastructure.net.http import (
+    RETRY_PATIENT,
+    RateLimited,
+    RetryPolicy,
+    fetch_json_retry,
+)
 from hrwork.infrastructure.storage import VacancyRecord
 
 from .base import Source, check_list_complete, register_source
@@ -37,6 +43,7 @@ from .hh import BROWSER_UA
 class HirifyCfg:
     api_url: str = "https://api.hirify.me/api/vacancies"
     max_pages: int = 2000                          # страховка от кривого last_page (~1200 стр.)
+    per_page: int = HIRIFY_PER_PAGE                 # 20 у портала по умолчанию; 100 -> меньше запросов
     # Политика ретраев транспорта — единственный источник значения (net/http.py). У hirify
     # четыре попытки и потолок паузы 10 с: публичный JSON-API легче HH, но прогон длинный.
     retry: RetryPolicy = RETRY_PATIENT
@@ -171,30 +178,58 @@ class HirifySource(Source):
     name = "hirify"
 
     def __init__(self, **_: Any) -> None:
-        pass                                    # прокси/сессия не нужны — публичный API
+        # прокси/сессия не нужны — публичный API
+        # 29.11.2026: анонимный API отдаёт 300 запросов на 14 ч, затем 429. Без этих полей
+        # источник делал 1900 страниц × 4 ретрая и висел 54 минуты; теперь первый 429
+        # останавливает обход, частичный список сохраняется, а статус уходит в отчёт сбора.
+        self._rate_limited = False
+        self.partial_error: str | None = None
 
     async def _curl_json(self, url: str) -> dict[str, Any] | None:
-        """GET url -> распарсенный JSON или None после ретраев с бэкоффом (net/http.py)."""
+        """GET url -> распарсенный JSON или None после ретраев с бэкоффом (net/http.py).
+
+        429 не ретраится: `RateLimited` приходит сразу, обход останавливается. Период
+        ожидания портал отдаёт в теле (`retry_after`, сейчас ~14 ч)."""
+        if self._rate_limited:
+            return None
         headers = {"User-Agent": BROWSER_UA, "Accept": "application/json"}
-        payload: dict[str, Any] | None = await fetch_json_retry(
-            url, headers=headers, policy=CFG.retry, log_context=f"hirify {url}")
+        try:
+            payload: dict[str, Any] | None = await fetch_json_retry(
+                url, headers=headers, policy=CFG.retry, log_context=f"hirify {url}",
+                raise_on_rate_limit=True)
+        except RateLimited as e:
+            self._rate_limited = True
+            secs = e.retry_after
+            wait = f"{secs / 3600:.1f} ч" if isinstance(secs, (int, float)) else "неизвестно"
+            self.partial_error = f"429 rate limited; повтор через ~{wait}"
+            log.error("hirify: 429 Too Many Requests — обход остановлен, повтор через ~{}. "
+                      "Анонимный лимит: 300 запросов / 14 ч; для полного сбора нужен "
+                      "официальный API Hirify Plus (HIRIFY_API_KEY).", wait)
+            return None
         return payload
 
     async def _get_page(self, page: int) -> dict[str, Any] | None:
-        return await self._curl_json(f"{CFG.api_url}?{HIRIFY_PARAMS}&page={page}")
+        return await self._curl_json(
+            f"{CFG.api_url}?{HIRIFY_PARAMS}&page={page}&per_page={CFG.per_page}")
 
     async def _get_one(self, slug: str) -> dict[str, Any] | None:
         """Одиночная вакансия /api/vacancies/{slug} — полный `text` (описание)."""
-        if not slug:
+        if not slug or self._rate_limited:
             return None
         d = await self._curl_json(f"{CFG.api_url}/{slug}")
         return d.get("data", d) if isinstance(d, dict) else None
 
     async def collect(self) -> list[VacancyRecord]:
+        self._rate_limited = False
+        self.partial_error = None
         # Этап 1: страница 1 -> last_page, дальше 2..N параллельно (HIRIFY_PAGE_CONCURRENCY).
         first = await self._get_page(1)
         if not first:
-            log.warning("hirify: страница 1 пуста — источник недоступен")
+            if self.partial_error:
+                log.warning("hirify: страница 1 не получена — {}; прошлый срез перенесёт "
+                            "мягкий гейт.", self.partial_error)
+            else:
+                log.warning("hirify: страница 1 пуста — источник недоступен")
             return []
         items: list[dict[str, Any]] = list(first.get("data") or [])
         # пагинация Laravel: last_page/total на верхнем уровне ответа (meta нет)
@@ -220,8 +255,15 @@ class HirifySource(Source):
             for chunk in pages:
                 items.extend(chunk)
         log.info("hirify: список собран — {} вакансий", len(items))
-        check_list_complete(len(items), total=total, per_page=per_page, failed=failed,
-                            source="hirify", max_lost_ratio=CFG.list_loss_max_ratio)
+        if self._rate_limited:
+            # 429 — не транзиентный недобор: остальное просто не запрашиваем. Отдаём
+            # частичный список с ошибкой на источнике; мягкий гейт сохранит остальное и
+            # перенесёт прошлые записи hirify.
+            log.warning("hirify: 429 после {} страниц — срез частичный ({} вакансий), "
+                        "порог полноты не проверяем", len(items) // max(per_page, 1), len(items))
+        else:
+            check_list_complete(len(items), total=total, per_page=per_page, failed=failed,
+                                source="hirify", max_lost_ratio=CFG.list_loss_max_ratio)
 
         # Этап 2: инкрементальный enrich. Описания из прошлого сбора берём из кеша (сеть не трогаем),
         # /slug тянем ТОЛЬКО для новых/изменившихся (по _sig), не более HIRIFY_ENRICH_MAX за прогон.

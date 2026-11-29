@@ -81,7 +81,8 @@ def _get_client() -> Any:
 async def fetch_bytes(url: str, *, headers: dict[str, Any] | None = None, proxy: str | None = None,
                       max_time: int = CURL_MAX_TIME,
                       doh_url: str | None = None,
-                      cookie: str | None = None) -> bytes | None:
+                      cookie: str | None = None,
+                      raise_on_rate_limit: bool = False) -> bytes | None:
     """GET url -> сырые bytes (или None при сбое / не-200 / пустом ответе). headers/proxy —
     структурно (бэкенд сам переведёт). Проксированный запрос под httpx-флагом идёт через curl.
 
@@ -89,10 +90,27 @@ async def fetch_bytes(url: str, *, headers: dict[str, Any] | None = None, proxy:
     ручки нет, поэтому запрос с DoH уходит в curl даже при HTTP_BACKEND=httpx.
 
     `cookie` — строка `name=value; …` (сессия hh.ru). Под curl она уходит в конфиг на stdin,
-    а не в argv: куки — такой же секрет, как пароль прокси."""
+    а не в argv: куки — такой же секрет, как пароль прокси.
+
+    `raise_on_rate_limit` превращает HTTP 429 в `RateLimited` (с `retry_after` из тела)
+    вместо `None`: так источник не тратит сотни ретраев на заблокированный IP."""
     if _BACKEND == "httpx" and proxy is None and not doh_url:
-        return await _httpx_fetch(url, headers, max_time, cookie)
-    return await _curl_fetch(url, headers, proxy, max_time, doh_url, cookie)
+        return await _httpx_fetch(url, headers, max_time, cookie, raise_on_rate_limit)
+    return await _curl_fetch(url, headers, proxy, max_time, doh_url, cookie,
+                             raise_on_rate_limit)
+
+
+class RateLimited(Exception):
+    """HTTP 429 с явным `Retry-After`/`retry_after` в теле.
+
+    Отдельный тип, а не `None`: иначе вызывающий не отличит «портал ответил 429 и просит
+    подождать 14 часов» от транзиентного сбоя и будет долбить его ретраями. Источники,
+    которым это важно (hirify), просят поднять исключение флагом `raise_on_rate_limit`.
+    """
+
+    def __init__(self, retry_after: float | None = None) -> None:
+        self.retry_after = retry_after
+        super().__init__(f"429 rate limited; retry_after={retry_after}")
 
 
 @dataclass(frozen=True)
@@ -146,6 +164,7 @@ async def fetch_bytes_retry(url: str, *, headers: dict[str, Any] | None = None,
                             proxy: str | None = None, max_time: int = CURL_MAX_TIME,
                             policy: RetryPolicy, doh_url: str | None = None,
                             cookie: str | None = None,
+                            raise_on_rate_limit: bool = False,
                             on_empty: EmptyAttemptHook | None = None) -> bytes | None:
     """GET url с ретраями транспорта -> сырые bytes либо None после всех попыток.
 
@@ -154,7 +173,8 @@ async def fetch_bytes_retry(url: str, *, headers: dict[str, Any] | None = None,
     """
     async def _try() -> bytes | None:
         return await fetch_bytes(url, headers=headers, proxy=proxy, max_time=max_time,
-                                 doh_url=doh_url, cookie=cookie)
+                                 doh_url=doh_url, cookie=cookie,
+                                 raise_on_rate_limit=raise_on_rate_limit)
 
     return await _retry(_try, policy, on_empty)
 
@@ -163,6 +183,7 @@ async def fetch_json_retry(url: str, *, headers: dict[str, Any] | None = None,
                            proxy: str | None = None, max_time: int = CURL_MAX_TIME,
                            policy: RetryPolicy, doh_url: str | None = None,
                            cookie: str | None = None,
+                           raise_on_rate_limit: bool = False,
                            parse: Callable[[Any], Any] | None = None,
                            log_context: str = "") -> Any | None:
     """GET url с ретраями транспорта -> разобранный JSON (либо None после всех попыток).
@@ -181,7 +202,8 @@ async def fetch_json_retry(url: str, *, headers: dict[str, Any] | None = None,
     """
     async def _try() -> Any | None:
         out = await fetch_bytes(url, headers=headers, proxy=proxy, max_time=max_time,
-                                doh_url=doh_url, cookie=cookie)
+                                doh_url=doh_url, cookie=cookie,
+                                raise_on_rate_limit=raise_on_rate_limit)
         if not out:
             return None
         try:
@@ -241,7 +263,8 @@ def _curl_config(proxy: str | None, cookie: str | None) -> bytes | None:
 
 async def _curl_fetch(url: str, headers: dict[str, Any] | None, proxy: str | None,
                       max_time: int, doh_url: str | None = None,
-                      cookie: str | None = None) -> bytes | None:
+                      cookie: str | None = None,
+                      raise_on_rate_limit: bool = False) -> bytes | None:
     args = [CURL, "-s", "--compressed", "-L", "--max-time", str(max_time), "-w", _STATUS_FMT]
     if doh_url:
         args += ["--doh-url", doh_url]
@@ -267,11 +290,30 @@ async def _curl_fetch(url: str, headers: dict[str, Any] | None, proxy: str | Non
     if status is None:
         _warn_no_status(err)
         return None
+    if status == 429 and raise_on_rate_limit:
+        raise RateLimited(_retry_after(out))
     return out if status == 200 and out else None
 
 
+def _retry_after(body: bytes | None) -> float | None:
+    """`retry_after` из JSON-тела 429 (curl не отдаёт заголовки в write-out)."""
+    if not body:
+        return None
+    try:
+        payload = json.loads(body.decode('utf-8', 'replace'))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get('retry_after')
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    return float(raw)
+
+
 async def _httpx_fetch(url: str, headers: dict[str, Any] | None,
-                       max_time: int, cookie: str | None = None) -> bytes | None:
+                       max_time: int, cookie: str | None = None,
+                       raise_on_rate_limit: bool = False) -> bytes | None:
     merged = dict(headers or {})
     if cookie:
         merged["Cookie"] = cookie
@@ -279,6 +321,8 @@ async def _httpx_fetch(url: str, headers: dict[str, Any] | None,
         r = await _get_client().get(url, headers=merged, timeout=max_time)
     except Exception:
         return None
+    if r.status_code == 429 and raise_on_rate_limit:
+        raise RateLimited(_retry_after(r.content))
     if r.status_code != 200 or not r.content:
         return None
     body: bytes = r.content

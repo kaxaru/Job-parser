@@ -162,7 +162,10 @@ INFO туда попадали вопрос рекрутера, отправля
   · `HH_ENRICH_STOP_AFTER_EMPTY = 50` — предохранитель enrich: после 50 карточек подряд
   без описания прогон прекращает дозагрузку и пишет ERROR (0 отключает). Без него протухшая
   сессия стоила 45 минут: 20k карточек × 5 ретраев, а кеш сохранялся без описаний.
-- `HIRIFY_PAGE_CONCURRENCY = 10` · `HIRIFY_ENRICH_CONCURRENCY = 8`
+- `HIRIFY_PAGE_CONCURRENCY = 10` · `HIRIFY_ENRICH_CONCURRENCY = 8` · `HIRIFY_PER_PAGE = 100`.
+  С 29.11.2026 анонимный API hirify ограничен **300 запросами / ~14 ч**; при 429 адаптер
+  останавливается сразу и сохраняет частичный список (`RateLimited` в `net/http.py`),
+  а полный срез требует официального API Hirify Plus с ключом.
 - `TALANTO_PAGE_CONCURRENCY = 8` · `TALANTO_ENRICH_CONCURRENCY = 8`
 - `PER_PAGE = 100` · `MAX_PAGES = 20` -> потолок 2000 вакансий на город
 - `CACHE_TTL_HOURS = 24` — крон ставит **20**, чтобы суточный запуск не попадал ровно

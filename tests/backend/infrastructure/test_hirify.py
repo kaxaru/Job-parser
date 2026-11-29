@@ -5,6 +5,7 @@ import pytest
 
 from hrwork.domain.role import Role
 from hrwork.infrastructure import sources, storage
+from hrwork.infrastructure.net.http import RateLimited
 from hrwork.infrastructure.sources import base, hirify
 from hrwork.infrastructure.sources.base import ListIncomplete, check_list_complete
 from hrwork.infrastructure.sources.hirify import (
@@ -302,6 +303,58 @@ def test_page_loss_above_two_percent_discards_the_run(failed_pages):
     with pytest.raises(ListIncomplete):
         _check_list_complete(18000 - failed_pages * 100, total=18000, per_page=100,
                              failed=list(range(1, failed_pages + 1)))
+
+
+def test_page_request_uses_100_per_page(monkeypatch):
+    """Анонимный лимит 300 запросов / 14 ч: 20 записей на страницу дают ~2000 запросов,
+    100 — ~345. Проверяем, что per_page реально уезжает в URL."""
+    src = HirifySource()
+    urls: list[str] = []
+
+    async def fake_json(url):
+        urls.append(url)
+        return {}
+
+    monkeypatch.setattr(src, "_curl_json", fake_json)
+    asyncio.run(src._get_page(2))
+    assert urls == [f"{CFG.api_url}?{hirify.HIRIFY_PARAMS}&page=2&per_page=100"]
+
+
+def test_rate_limit_stops_after_first_page_with_partial_error(monkeypatch):
+    """29.11.2026: анонимный API отдаёт 300 запросов / 14 ч, затем 429. Нельзя делать
+    1900 страниц × ретраи: первый 429 останавливает обход, ошибка уходит в отчёт."""
+    src = HirifySource()
+    calls: list[str] = []
+
+    async def limited(_url, **_kw):
+        calls.append(_url)
+        raise RateLimited(3600)
+
+    monkeypatch.setattr(hirify, "fetch_json_retry", limited)
+    assert asyncio.run(src.collect()) == []
+    assert len(calls) == 1
+    assert src.partial_error is not None
+    assert "429" in src.partial_error
+    assert "1.0 ч" in src.partial_error
+
+
+def test_rate_limit_mid_list_keeps_already_collected_pages(monkeypatch):
+    """429 на странице 2 не должен выбрасывать страницу 1: частичный срез сохраняется,
+    а ошибка уходит в `partial_error`; полноту списка в этом случае не проверяем."""
+    src = HirifySource()
+
+    async def fake_page(page):
+        if page == 1:
+            return {"data": [ITEM], "last_page": 5, "total": 500, "per_page": 100}
+        src._rate_limited = True
+        src.partial_error = "429 rate limited; повтор через ~14.3 ч"
+        return None
+
+    monkeypatch.setattr(src, "_get_page", fake_page)
+    out = asyncio.run(src.collect())
+    assert len(out) == 1
+    assert out[0].vacancy.id == "hirify_712795"
+    assert "429" in (src.partial_error or "")
 
 
 def test_collect_refuses_a_truncated_list_instead_of_returning_it(monkeypatch):

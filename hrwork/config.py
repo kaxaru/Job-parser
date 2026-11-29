@@ -183,6 +183,10 @@ CURL_MAX_TIME = int(os.getenv('CURL_MAX_TIME', '25'))          # таймаут 
 HTTP_BACKEND = os.getenv('HTTP_BACKEND', 'curl').strip().lower()
 HIRIFY_PAGE_CONCURRENCY = int(os.getenv('HIRIFY_PAGE_CONCURRENCY', '10'))   # параллельных страниц списка
 HIRIFY_ENRICH_CONCURRENCY = int(os.getenv('HIRIFY_ENRICH_CONCURRENCY', '8'))  # параллельных /slug
+# Анонимный API отдаёт по 20 записей, а лимит — 300 запросов / 14 ч. При 100 на страницу
+# полный срез (~34.5k) требует ~345 запросов: почти в лимит, и каждый лишний запрос
+# обходится дороже. Потолок портала — 100; больше он игнорирует.
+HIRIFY_PER_PAGE = int(os.getenv('HIRIFY_PER_PAGE', '100'))
 # talanto.work — публичный JSON-API (limit/offset). Без period — все активные (~40k);
 # period=month срезал бы до ~22k, но свежесть и так фильтруют fresh/ghost-классы.
 TALANTO_PARAMS = os.getenv('TALANTO_PARAMS', 'limit=100&sort=newest')

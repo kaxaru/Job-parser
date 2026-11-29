@@ -48,11 +48,13 @@ class _FakeCurl:
 
 def _fetch(monkeypatch: pytest.MonkeyPatch, curl: _FakeCurl,
            url: str = URL, proxy: str | None = None,
-           doh_url: str | None = None, cookie: str | None = None) -> bytes | None:
+           doh_url: str | None = None, cookie: str | None = None,
+           raise_on_rate_limit: bool = False) -> bytes | None:
     monkeypatch.setattr(H, "_BACKEND", "curl")      # боевой дефолт, не зависим от .env прогона
     monkeypatch.setattr(asyncio, "create_subprocess_exec", curl)
     return asyncio.run(H.fetch_bytes(url, headers={"User-Agent": "UA"}, proxy=proxy,
-                                     doh_url=doh_url, cookie=cookie))
+                                     doh_url=doh_url, cookie=cookie,
+                                     raise_on_rate_limit=raise_on_rate_limit))
 
 
 # ── Код ответа: паритет с httpx (аудит 08.08.2026, п.10) ────────────────────────────────
@@ -73,6 +75,20 @@ def test_non_200_response_is_not_returned_as_data(monkeypatch, status):
 
 def test_empty_body_with_200_returns_none(monkeypatch):
     assert _fetch(monkeypatch, _FakeCurl(stdout=b"", status=b"200")) is None
+
+
+def test_rate_limit_raises_with_retry_after_when_requested(monkeypatch):
+    """hirify просит `raise_on_rate_limit`: 429 не должен превращаться в None и
+    запускать четыре ретрая на каждую из 1900 страниц."""
+    curl = _FakeCurl(stdout=b'{"retry_after": 51851}', status=b"429")
+    with pytest.raises(H.RateLimited) as err:
+        _fetch(monkeypatch, curl, raise_on_rate_limit=True)
+    assert err.value.retry_after == 51851
+
+
+def test_rate_limit_stays_none_without_flag(monkeypatch):
+    assert _fetch(monkeypatch, _FakeCurl(stdout=b'{"retry_after": 10}',
+                                         status=b"429")) is None
 
 
 def test_curl_process_failure_returns_none(monkeypatch):

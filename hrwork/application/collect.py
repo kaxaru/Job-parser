@@ -238,10 +238,11 @@ async def _collect_one(name: str, proxies: list[str]) -> _SourceRun:
     elapsed = time.perf_counter() - started
     # Адаптер может вернуть записи и одновременно сообщить, что enrich оборван
     # предохранителем (HH): это не «источник упал», но и не «ok».
+    partial_error = getattr(source, 'partial_error', None)
     enrich_error = getattr(source, 'enrich_error', None)
-    error = str(enrich_error) if enrich_error else None
+    error = str(partial_error or enrich_error) if (partial_error or enrich_error) else None
     if error:
-        log.error('Источник {}: {} вакансий, но enrich неполный: {}', name, len(got), error)
+        log.error('Источник {}: {} вакансий, но срез неполный: {}', name, len(got), error)
     log.info('Источник {}: {} вакансий за {:.1f}с', name, len(got), elapsed)
     return _SourceRun(name, got, elapsed, error)
 
