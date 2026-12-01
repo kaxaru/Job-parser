@@ -29,7 +29,7 @@ function vac(over = {}) {
     id: '1', name: 'Python Backend', employer: 'Acme', url: '', city: 'Москва',
     sal_from: null, sal_to: null, sal_mid: null, currency: 'RUR',
     exp: '1–3 года', exp_id: 'between1And3',
-    schedule: 'remote', techs: ['Python'], remote_any: true,
+    schedule: 'remote', techs: ['Python'], remote_any: true, countries: [],
     role: 'Backend', status: null, needs_form: false,
     ...over,
   };
@@ -40,8 +40,10 @@ function flt(over = {}) {
     search: [], resumeOnly: false, langs: new Set(), roles: new Set(),
     showNonIt: false, exps: new Set(), emps: new Set(),
     minSal: 0, maxSal: 1_000_000, salMax: 1_000_000,
-    city: '', schedule: 'all', status: 'all', source: 'all', displayCurs: ['RUB'],
-    dateFrom: '', dateTo: '', sort: 'none', matchSort: false,
+    city: '', schedule: 'all', status: 'all', hideApplied: false, source: 'all',
+    countries: new Set(),
+    displayCurs: ['RUB'], dateFrom: '', dateTo: '', sort: 'none', matchSort: false,
+    marks: {},
     ...over,
   };
 }
@@ -476,6 +478,60 @@ describe('countActiveFilters — счётчик на свёрнутой пане
      расходились — выдача резалась бы, а бейдж фильтров молчал (аудит 2026-09-23). */
   it('незаполненный ползунок фильтром не считается', () => {
     assert.equal(countActiveFilters(flt2({ maxSal: null })), 0);
+  });
+  it('«Скрыть откликнутые» считается, но не в режиме «Мои»', () => {
+    assert.equal(countActiveFilters(flt2({ hideApplied: true })), 1);
+    assert.equal(countActiveFilters(flt2({ hideApplied: true, status: 'mine' })), 1);
+  });
+  it('страна найма считается одной группой', () => {
+    assert.equal(countActiveFilters(flt2({ countries: new Set(['Германия', 'Польша']) })), 1);
+  });
+});
+
+describe('filterVacancies — страна найма', () => {
+  const de = vac({ id: 'de', countries: ['Германия', 'Польша'] });
+  const us = vac({ id: 'us', countries: ['USA'] });
+  const unknown = vac({ id: 'u', countries: [] });
+  const ids = f => filterVacancies([de, us, unknown], flt(f)).map(v => v.id);
+
+  it('внутри выбранных стран — OR, с остальными — AND', () => {
+    assert.deepEqual(ids({ countries: new Set(['Польша']) }), ['de']);
+    assert.deepEqual(ids({ countries: new Set(['Германия', 'USA']) }), ['de', 'us']);
+    assert.deepEqual(ids({ countries: new Set(['Испания']) }), []);
+  });
+
+  it('карточка без страны проходит только через пункт «Не указано»', () => {
+    assert.deepEqual(ids({ countries: new Set(['']) }), ['u']);
+    assert.deepEqual(ids({ countries: new Set(['Германия']) }), ['de']);
+  });
+
+  it('страна комбинируется с ролью/форматом через AND', () => {
+    const remoteDe = vac({ id: 'r', countries: ['Германия'], schedule: 'remote' });
+    const officeDe = vac({ id: 'o', countries: ['Германия'], schedule: 'office' });
+    const out = filterVacancies([remoteDe, officeDe],
+      flt({ countries: new Set(['Германия']), schedule: 'remote' }));
+    assert.deepEqual(out.map(v => v.id), ['r']);
+  });
+});
+
+describe('filterVacancies — скрыть откликнутые', () => {
+  const applied = vac({ id: 'a', applied: { ts: '2026-07-05T10:00:00' } });
+  const manual = vac({ id: 'm' });
+  const clean = vac({ id: 'b' });
+  const ids = f => filterVacancies([applied, manual, clean], flt(f)).map(v => v.id);
+
+  it('скрывает и журнал applied_log, и ручную метку «Отклик»', () => {
+    assert.deepEqual(ids({ hideApplied: true, marks: { m: 'applied' } }), ['b']);
+  });
+
+  it('без флага не трогает выдачу', () => {
+    assert.deepEqual(ids({}), ['a', 'm', 'b']);
+  });
+
+  it('в режиме «Мои» флаг не обнуляет выдачу: там уже только отклики', () => {
+    const out = filterVacancies([applied, clean],
+      flt({ hideApplied: true, status: 'mine', dateFrom: '2026-07-01' }));
+    assert.deepEqual(out.map(v => v.id), ['a']);
   });
 });
 

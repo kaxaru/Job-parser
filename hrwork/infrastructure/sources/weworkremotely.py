@@ -68,6 +68,16 @@ def _city(region: str) -> str:
     return REMOTE_CITY if value.lower() in _ANYWHERE else value
 
 
+def _countries(region: str) -> list[str]:
+    """`region` -> страны найма. «USA Only» -> USA, «Anywhere» -> пусто."""
+    value = " ".join(region.split())
+    if value.lower() in _ANYWHERE:
+        return []
+    if value.lower().endswith(" only"):
+        value = value[:-5]
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
 def _normalize(it: dict[str, str]) -> VacancyRecord | None:
     """Карточка WWR -> VacancyRecord (ACL: внешняя схема живёт только здесь)."""
     slug = item_slug(it)
@@ -95,6 +105,7 @@ def _normalize(it: dict[str, str]) -> VacancyRecord | None:
         published_at=published,
         responses=None,
         source=SOURCE,
+        countries=_countries(str(it.get("region") or "")),
     )
     return VacancyRecord(
         vacancy=vac,

@@ -15,6 +15,7 @@ from typing import Any
 # Развязка — вынос чистых констант в модуль без side-effect'ов, см. docs/domain.md
 # «Известные компромиссы».
 from hrwork.config import LANG_KEYS, ROLE_PATTERNS, TECH_PATTERNS
+from hrwork.domain.country import Country
 from hrwork.domain.employment import EMPLOYMENT_SIG, Employment, detect_employment
 from hrwork.domain.experience import Experience
 from hrwork.domain.models import Vacancy
@@ -284,7 +285,8 @@ def build_vacancy(*, vid: Any, name: Any, city: Any, city_id: Any, salary: Any,
                   created_at: Any, published_at: Any, responses: Any, source: Any,
                   techs: list[str] | None = None,
                   employment: tuple[Employment, ...] | None = None,
-                  employment_field: tuple[Employment, ...] = ()) -> Vacancy:
+                  employment_field: tuple[Employment, ...] = (),
+                  countries: Any = ()) -> Vacancy:
     """Доменная фабрика: собрать Vacancy, посчитав техи (по detect_text) и роль (по тайтлу).
     Единая точка детекции стека/роли для ВСЕХ ACL — и persisted-dict (parse_vacancy),
     и адаптеров источников (hh/hirify). detect_text = тайтл + текст сниппета/карточки.
@@ -319,6 +321,7 @@ def build_vacancy(*, vid: Any, name: Any, city: Any, city_id: Any, salary: Any,
         responses    = responses,
         source       = source or 'hh',
         employment   = employment,
+        countries    = Country.many(countries),
     )
 
 
@@ -358,5 +361,6 @@ def parse_vacancy(raw: dict[str, Any]) -> Vacancy:
         # лежит в raw отдельным полем и подмешивается при промахе кеша (иначе правка
         # словаря форм молча теряла бы всё, что сказано галочками, а не прозой).
         employment_field = tuple(filter(None, (Employment.from_code(c)
-                                               for c in raw.get('employment') or ()))),
+                                            for c in raw.get('employment') or ()))),
+        countries    = raw.get('_countries') or (),
     )

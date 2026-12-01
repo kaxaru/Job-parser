@@ -136,6 +136,7 @@ def test_city_prefers_city_field_and_restores_case():
 def test_city_falls_back_to_country():
     v = web3career._normalize(_job(city="", location="", country="germany")).vacancy
     assert v.city == "Germany"
+    assert [c.name for c in v.countries] == ["germany"]
 
 
 def test_fully_remote_without_place_is_labelled():

@@ -41,6 +41,13 @@ def test_weworkremotely_maps_card_to_domain():
     assert v.source == "weworkremotely"
     assert v.schedule is Schedule.REMOTE
     assert r.url == "https://weworkremotely.com/remote-jobs/acme-senior-python-engineer"
+    assert v.countries == ()                            # Anywhere = страны нет
+
+
+def test_region_only_strips_the_only_suffix():
+    assert weworkremotely._countries("USA Only") == ["USA"]
+    assert weworkremotely._countries("Anywhere in the World") == []
+    assert weworkremotely._countries("Germany, Poland") == ["Germany", "Poland"]
 
 
 def test_weworkremotely_title_without_company_keeps_the_role():

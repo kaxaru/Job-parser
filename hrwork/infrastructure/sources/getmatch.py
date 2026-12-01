@@ -208,6 +208,7 @@ def _normalize(it: dict[str, Any], full: dict[str, Any] | None = None,
         published_at=published,                 # переоткрытия у портала нет — разрыв всегда 0
         responses=None,                         # счётчика откликов API не отдаёт
         source="getmatch",
+        countries=[r.get("country") for r in (it.get("location_requirements") or [])],
     )
     return VacancyRecord(vacancy=vac, url=f"{SITE}{it.get('url') or ''}",
                          description_html=desc_html, requirement=snippet,

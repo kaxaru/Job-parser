@@ -813,6 +813,7 @@ export function countActiveFilters(f = {}) {
     size(f.roles) > 0,
     size(f.exps) > 0,
     size(f.emps) > 0,
+    size(f.countries) > 0,
     !!(f.city || '').trim(),
     !!(f.search || []).length,
     (f.schedule || 'all') !== 'all',
@@ -824,6 +825,7 @@ export function countActiveFilters(f = {}) {
     !!f.showNonIt,
     !!(f.dateFrom || f.dateTo),
     isSalaryFilterOn(f),
+    !!f.hideApplied && (f.status || 'all') !== 'mine',
   ].filter(Boolean).length;
 }
 
@@ -893,6 +895,11 @@ export function filterVacancies(vacancies, f) {
     /* «Мои отклики»: ограничить выдачу откликами в календарном диапазоне (лупа, RFC-004).
        appliedInRange смотрит v.applied.ts — уже ПО выбранному профилю (effectiveApplied). */
     if (mineMode && !appliedInRange(v, f.dateFrom, f.dateTo)) return false;
+    /* «Скрыть откликнутые» — ОБРАТНЫЙ режим к «Мои», но не зеркало статуса:
+       скрываем и запись журнала, и ручную метку «Отклик». В mine флаг игнорируется:
+       там уже отобраны только отклики, и иначе выдача стала бы пустой. */
+    if (f.hideApplied && !mineMode
+        && (v.applied?.ts || (f.marks || {})[v.id] === 'applied')) return false;
     /* фильтр по аккаунтам (RFC-004, мультиселект профилей): вакансия проходит, если на неё
        откликался ХОТЬ ОДИН выбранный аккаунт; призракам это разрешает показ (их смысл — журнал) */
     if (accSel && !(v.applied?.accounts || []).some(c => f.accountFilter.has(c))) return false;
@@ -926,6 +933,13 @@ export function filterVacancies(vacancies, f) {
       }
     }
     if (f.source && f.source !== 'all' && v.source !== f.source) return false;  /* портал-источник */
+    /* Страна/регион найма: OR внутри выбранных, AND с остальными. Пустой код — «Не указано»;
+       карточка без стран не проходит фильтр по конкретной стране. */
+    if (f.countries?.size) {
+      const cs = v.countries || [];
+      const hit = cs.length ? cs.some(c => f.countries.has(c)) : f.countries.has('');
+      if (!hit) return false;
+    }
     if (f.city && !cityMatches(v.city, f.city, f.cityExact)) return false;
     /* «Удалённо»/«Офис» — по домену (`isRemoteLike` = remote + гибрид), а не по литералу
        'remote': иначе flexible попадал в офисный бакет, а отчёты считали его удалёнкой */

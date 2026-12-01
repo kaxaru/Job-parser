@@ -77,6 +77,14 @@ def _city(it: dict[str, Any]) -> str:
     return geo or REMOTE_CITY
 
 
+def _countries(it: dict[str, Any]) -> list[str]:
+    """`jobGeo` -> страны/регионы найма; «Anywhere» — отсутствие ограничения."""
+    geo = " ".join(str(it.get("jobGeo") or "").split())
+    if not geo or geo.lower() == "anywhere":
+        return []
+    return [part.strip() for part in geo.split(",") if part.strip()]
+
+
 def _normalize(it: dict[str, Any]) -> VacancyRecord:
     """Карточка jobicy -> VacancyRecord (ACL: внешняя схема живёт только здесь)."""
     name = str(it.get("jobTitle") or "")
@@ -98,6 +106,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
         published_at=when,
         responses=None,
         source="jobicy",
+        countries=_countries(it),
     )
     return VacancyRecord(vacancy=vac, url=str(it.get("url") or ""),
                          description_html=desc, requirement=excerpt or desc[:SNIPPET_MAX],

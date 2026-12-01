@@ -62,6 +62,7 @@ def test_normalize_maps_to_domain():
     assert r.url == "https://hirify.me/jobs/712795-python-developer-middlejunior"
     assert v.employer == "Torc"
     assert v.city == "United Kingdom"
+    assert [c.name for c in v.countries] == ["United Kingdom"]
     assert v.schedule.hh_code == "remote"
     assert (v.salary.frm, v.salary.to, v.salary.currency) == (600, 700, "USD")
     assert v.experience.hh_id == "between1And3"          # junior — самый младший грейд

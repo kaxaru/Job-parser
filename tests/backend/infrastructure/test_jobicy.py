@@ -66,7 +66,10 @@ def test_jobicy_level_maps_to_experience(level, expected):
 def test_jobicy_geo_becomes_city(geo, expected):
     # география найма — то же, что locationRestrictions у himalayas: «remote» на глобальном
     # рынке чаще всего значит «remote в пределах одной страны»
-    assert jobicy._normalize(_jobicy(jobGeo=geo)).vacancy.city == expected
+    v = jobicy._normalize(_jobicy(jobGeo=geo)).vacancy
+    assert v.city == expected
+    expected_countries = [] if geo in ("Anywhere", "") else [x.strip() for x in geo.split(",") if x.strip()]
+    assert [c.name for c in v.countries] == expected_countries
 
 
 def test_jobicy_iso_date_is_kept():

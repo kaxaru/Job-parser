@@ -144,6 +144,7 @@ def test_himalayas_seniority_maps_to_experience(seniority, expected):
 def test_himalayas_location_restrictions_become_city():
     v = himalayas._normalize(_him(locationRestrictions=["United States", "Canada"])).vacancy
     assert v.city == "United States, Canada"
+    assert [c.name for c in v.countries] == ["United States", "Canada"]
 
 
 def test_himalayas_no_restrictions_uses_the_shared_remote_label():

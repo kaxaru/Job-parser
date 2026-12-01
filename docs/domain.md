@@ -17,7 +17,8 @@
 `experience: Experience | None` · `schedule: Schedule` (обязателен) · `techs: list[str]` ·
 `role: Role` · `employer` · `created_at` / `published_at` (ISO) · `responses: int | None` ·
 `source` · `employment: tuple[Employment, ...]` (формы оформления, названные в тексте;
-пустой кортеж = не сказано).
+пустой кортеж = не сказано) · `countries: tuple[Country, ...]` (страны/регионы НАЙМА;
+пустой кортеж = портал не назвал).
 
 Поведение — методами на сущности (`models.py::Vacancy`), а не в сервисах:
 `age_days()`, `fresh_class()`, `is_ghost()`, `republish_gap_days()`, `is_remote()`,
@@ -314,6 +315,16 @@ load_dotenv (см. «Известные компромиссы»).
 оставлены и в `Data/ML`: попытка вынуть их оттуда уронила 3520 вакансий в `NON_IT`
 (на не-РФ источниках это означало бы отсев прямо на сборе). Подробности и цифры —
 в комментарии у ключа `'GenAI'` в `config.py`.
+
+### `Country` — `domain/country.py::Country`
+
+Страна/регион **найма**, не юридический адрес работодателя. VO, а не `str`: «Anywhere»,
+«Worldwide» и пустое значение — не страны, а отсутствие ограничения; `Country.from_label`
+возвращает `None`, чтобы они не попадали отдельными бакетами в фасет. У вакансии — кортеж:
+глобальный портал часто разрешает найм из нескольких стран. ACL передаёт значения портала
+(hirify `regions`, himalayas `locationRestrictions`, getmatch `location_requirements[].country`,
+WWR `region`, web3/jobicy `country`/`jobGeo`). У hh и части ATS структурной страны нет —
+пустой кортеж, и это штатное «Не указано», а не ошибка.
 
 ### `FreshnessClass` — `domain/freshness.py::FreshnessClass`
 

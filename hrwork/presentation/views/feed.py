@@ -246,6 +246,9 @@ def build_feed() -> None:
             # Подписи не дублируем: их отдаёт мост EMP_LABELS_PY, иначе переименование
             # подписи потребовало бы пересбора всех 74 МБ данных.
             "emp_ids":  [e.code for e in v.employment],
+            # Страны/регионы НАЙМА (не юридический адрес работодателя). Подписи — как
+            # отдал портал; фасет строится из фактических значений, без словаря в JS.
+            "countries": [c.name for c in v.countries],
             "techs":    v.techs,
             # Языки, названные В ТАЙТЛЕ. Отдельно от `techs` (там языки из описания тоже):
             # ось языка в скоринге обязана верить тайтлу, иначе «Инженер-разработчик C++»
@@ -275,6 +278,7 @@ def build_feed() -> None:
         descs[v.id] = sanitize_desc(rec.description_html.strip() or rec.requirement)
 
     cities  = sorted({r["city"] for r in records if r["city"]})
+    countries = sorted({country for r in records for country in r["countries"]})
     langs   = sorted(LANG_KEYS)
     sal_max = _salary_slider_max(mids_rub)
     # Роли-чипы: только IT-роли, что реально встретились, в порядке ROLE_PATTERNS.
@@ -415,6 +419,7 @@ def build_feed() -> None:
     n_dead = sum(1 for r in records if r["needs_form"] and r["form_dead"])
     html = env.get_template("feed.html.j2").render(
         cities=cities,
+        countries=countries,
         langs=langs,
         roles=roles,
         nonit=nonit,

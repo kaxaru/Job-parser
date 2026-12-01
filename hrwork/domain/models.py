@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 
 from hrwork.domain import freshness
+from hrwork.domain.country import Country
 from hrwork.domain.employment import Employment
 from hrwork.domain.experience import Experience
 from hrwork.domain.role import Role
@@ -38,6 +39,10 @@ class Vacancy:
     # вакансия обязана попадать в оба фильтра. Пустой кортеж = в тексте не сказано;
     # додумывать «раз это hh, значит ТК» нельзя (`domain/employment.py`).
     employment: tuple[Employment, ...] = ()
+    # Страны/регионы НАЙМА (не юридический адрес работодателя): hirify `regions`,
+    # himalayas `locationRestrictions`, getmatch `location_requirements[].country` и т.п.
+    # Пустой кортеж = портал страну не назвал; «Anywhere» тоже сюда не попадает.
+    countries: tuple[Country, ...] = ()
 
     # ── Поведение сущности над её же датами/форматом (раньше — свободные функции
     # freshness.*(v.created_at) у каждого потребителя). Тонкие делегаты к доменному

@@ -121,6 +121,7 @@ class JsonVacancyRepository:
             # а не кеш: пересчитать его из текста нельзя (см. `VacancyRecord`).
             "employment": [e.code for e in r.portal_employment],
             "_source": v.source,
+            "_countries": [c.name for c in v.countries],
             "_sig": r.sig,
             "_enriched": r.enriched,
             "_enriched_at": r.enriched_at,

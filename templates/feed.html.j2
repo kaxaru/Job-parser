@@ -134,6 +134,24 @@
     </div>
   </div>
 
+  {% if countries %}
+  <!-- Страна/регион найма. Мультивыбор, как язык/роль: внутри выбранных — OR,
+       с остальными фильтрами — AND. Пустое значение — «Не указано»: портал не назвал
+       страну (hh/ATS) или это удалёнка без ограничения («Anywhere»). -->
+  <div class="filter-group">
+    <span class="filter-label">Страна</span>
+    <details class="multi-sel pick-sel" id="country-sel">
+      <summary id="country-summary">все</summary>
+      <div class="multi-sel-body lang-grid">
+        {% for country in countries %}
+        <label class="lang-label"><input type="checkbox" class="country-cb" value="{{ country }}">{{ country }}</label>
+        {% endfor %}
+        <label class="lang-label"><input type="checkbox" class="country-cb" value="">Не указано</label>
+      </div>
+    </details>
+  </div>
+  {% endif %}
+
   <!-- City: input + datalist — тот же выпадающий список, но с поиском внутри.
        Городов ~1800: листать список глазами было дольше, чем набрать три буквы. -->
   <div class="filter-group">
@@ -234,6 +252,18 @@
     </div>
   </div>
   {% endif %}
+
+  <!-- Скрыть откликнутые: обратный режим к «Мои». Скрывает вакансии с записью в
+       applied_log или ручной меткой «Отклик». Состояние сессионное и сбрасывается
+       вместе с остальными фильтрами; в режиме «Мои» кнопка disabled, потому что там
+       уже только отклики. -->
+  <div class="filter-group">
+    <span class="filter-label">Отклики</span>
+    <div class="sched-btns">
+      <button class="sched-btn" id="hide-applied-toggle"
+              title="Скрыть вакансии, на которые уже есть отклик (журнал или метка)">🙈 Скрыть откликнутые</button>
+    </div>
+  </div>
 
 </div>
 

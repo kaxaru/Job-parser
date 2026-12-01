@@ -40,8 +40,10 @@ const store = createStore({
   salMax: SAL_MAX,
   city: '',
   cityExact: false,          /* true — значение выбрано из datalist, а не набрано частично */
+  countries: new Set(),      /* страны/регионы найма; пусто = все */
   schedule: 'all',
   status: 'all',
+  hideApplied: false,        /* скрыть вакансии с откликом (журнал или ручная метка) */
   source: 'all',
   displayCurs: [CUR_DEFAULT],
   dateFrom: '',
@@ -165,6 +167,7 @@ const CHECK_GROUPS = [
   ['.exp-cb', 'exps'],
   ['.emp-cb', 'emps'],
   ['.role-cb', 'roles'],
+  ['.country-cb', 'countries'],
 ];
 for (const [selector, key] of CHECK_GROUPS) {
   document.querySelectorAll(selector).forEach(cb => {
@@ -179,7 +182,8 @@ for (const [selector, key] of CHECK_GROUPS) {
 /* Подписи свёрнутых выпадашек «Язык»/«Роль» (24.09.2026: пилюли ушли в выпадающие списки).
    Порядок — разметки; источник выбора — стор, поэтому подпись верна и после сброса фильтров. */
 const PICK_SUMMARIES = [['lang-summary', '.lang-cb:not(.exp-cb):not(.emp-cb)', 'langs'],
-                        ['role-summary', '.role-cb', 'roles']];
+                        ['role-summary', '.role-cb', 'roles'],
+                        ['country-summary', '.country-cb', 'countries']];
 for (const [id, selector, key] of PICK_SUMMARIES) {
   const el = document.getElementById(id);
   if (!el) continue;
@@ -197,6 +201,28 @@ if (nonitBtn) nonitBtn.addEventListener('click', () => {
   nonitBtn.classList.toggle('active', showNonIt);
   store.update({ showNonIt });
 });
+
+/* Скрыть откликнутые. Это НЕ CRM-статус: не пишем в marks и не трогаем журнал.
+   В режиме «Мои» (status='mine') кнопка disabled — там уже только отклики, и флаг
+   дал бы пустую выдачу без объяснения. `filterVacancies` дополнительно игнорирует
+   флаг в mine, поэтому даже старое состояние не может обнулить режим. */
+const hideAppliedBtn = document.getElementById('hide-applied-toggle');
+if (hideAppliedBtn) {
+  hideAppliedBtn.addEventListener('click', () => {
+    if (hideAppliedBtn.disabled) return;
+    const hideApplied = !store.get().hideApplied;
+    hideAppliedBtn.classList.toggle('active', hideApplied);
+    store.update({ hideApplied });
+  });
+  store.subscribe(s => {
+    const mine = s.status === 'mine';
+    hideAppliedBtn.disabled = mine;
+    hideAppliedBtn.classList.toggle('active', s.hideApplied && !mine);
+    hideAppliedBtn.title = mine
+      ? 'В режиме «Мои» уже только отклики'
+      : 'Скрыть вакансии, на которые уже есть отклик (журнал или метка)';
+  });
+}
 
 const salMinEl  = document.getElementById('sal-min');
 const salMaxEl  = document.getElementById('sal-max');
@@ -357,15 +383,18 @@ function resetFilters() {
   const state = {
     minSal: 0, maxSal: SAL_MAX, salMax: SAL_MAX, city: '', cityExact: false,
     dateFrom: '', dateTo: '', matchSort: false, resumeOnly: false, search: [],
-    showNonIt: false, chatFilter: '', accountFilter: new Set(),
+    showNonIt: false, hideApplied: false, chatFilter: '', accountFilter: new Set(),
+    countries: new Set(),
     displayCurs: [CUR_DEFAULT],          /* валюты показа — галочки ставит resetCurs ниже */
   };
   store.get().langs.clear();
   store.get().exps.clear();
   store.get().emps.clear();
   store.get().roles.clear();
-  document.querySelectorAll('.lang-cb, .role-cb').forEach(cb => { cb.checked = false; });
+  store.get().countries.clear();
+  document.querySelectorAll('.lang-cb, .role-cb, .country-cb').forEach(cb => { cb.checked = false; });
   nonitBtn?.classList.remove('active');
+  hideAppliedBtn?.classList.remove('active');
   salMinEl.max = SAL_MAX; salMaxEl.max = SAL_MAX;          /* валюта -> дефолт RUB */
   salMinEl.value = 0; salMaxEl.value = SAL_MAX;
   salMinVal.textContent = fmtK(0); salMaxVal.textContent = fmtK(SAL_MAX);

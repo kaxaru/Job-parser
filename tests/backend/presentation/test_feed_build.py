@@ -295,6 +295,7 @@ def test_bot_interview_code_injected_from_python(feed_globals):
     ("v1", "exp", "1–3 года"),          # Experience.label (EXP_LABELS['between1And3']) — ПОКАЗ
     ("v1", "exp_id", "between1And3"),   # Experience.hh_id — КОД для чипов и скоринга resume.js
     ("v1", "schedule", "remote"),
+    ("v1", "countries", []),              # у hh страны найма нет — пустой список
     ("v1", "techs", ["Python", "Docker"]),
     ("v1", "remote_any", True),         # schedule=remote
     ("v1", "role", "Backend"),

@@ -128,6 +128,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
         published_at=pub,
         responses=None,
         source="himalayas",
+        countries=it.get("locationRestrictions") or (),
     )
     return VacancyRecord(vacancy=vac, url=str(it.get("applicationLink") or it.get("guid") or ""),
                          description_html=desc, requirement=excerpt or desc[:SNIPPET_MAX],

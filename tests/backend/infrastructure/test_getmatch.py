@@ -61,6 +61,7 @@ def test_normalize_maps_to_domain():
     assert v.source == "getmatch"
     assert v.employer == "Сбер"
     assert v.city == "Москва"                           # из location_requirements, не из label
+    assert [c.name for c in v.countries] == ["Россия"]
     assert r.url == "https://getmatch.ru/vacancies/35091-administrator-sistem-sbora-sobytii"
     assert v.schedule.hh_code == "fullDay"
     assert v.experience.hh_id == "between3And6"         # seniority=senior

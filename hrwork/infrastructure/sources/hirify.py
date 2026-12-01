@@ -165,6 +165,7 @@ def _normalize(it: dict[str, Any], full: dict[str, Any] | None = None, *,
         published_at=it.get("created_at"),      # у hirify нет переоткрытия
         responses=None,
         source="hirify",
+        countries=[r.get("name_en") for r in regions],
     )
     return VacancyRecord(vacancy=vac, url=f"https://hirify.me/jobs/{it.get('slug', '')}",
                          description_html=desc_html, requirement=snippet,
