@@ -417,9 +417,14 @@ def build_feed() -> None:
     # из выдачи вакансии); формат совпадает с живым пересчётом refreshFormsChip (main.js)
     n_alive = sum(1 for r in records if r["needs_form"] and not r["form_dead"])
     n_dead = sum(1 for r in records if r["needs_form"] and r["form_dead"])
+    # Версия бандла в URL: браузер кэширует feed.js по Last-Modified, и после правки JS
+    # в открытой вкладке оставался старый код даже при перезагрузке. mtime меняется каждым
+    # esbuild-прогоном, ?v= гарантирует загрузку нового файла без ручной чистки кэша.
+    feed_js_version = int(feed_js.stat().st_mtime) if feed_js.exists() else 0
     html = env.get_template("feed.html.j2").render(
         cities=cities,
         countries=countries,
+        feed_js_version=feed_js_version,
         langs=langs,
         roles=roles,
         nonit=nonit,

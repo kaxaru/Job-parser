@@ -839,6 +839,19 @@ export function cityMatches(city, query, exact = false) {
   return exact ? c === q : c.includes(q);
 }
 
+/* Города для подсказки в фильтре — только те, что реально есть у выбранного портала.
+   Общий список по всем источникам подмешивал к hh города talanto/ATS (Aachen, AU-Sydney),
+   выбрать их при фильтре hh было нельзя: получался ноль. */
+export function citiesForSource(vacancies, source = 'all') {
+  const cities = new Set();
+  for (const v of vacancies) {
+    if (!v.city) continue;
+    if (source && source !== 'all' && v.source !== source) continue;
+    cities.add(v.city);
+  }
+  return [...cities].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
 /* Компаратор «пустые в конец» — одна фабрика на три ключа сортировки, где правило было
    выписано трижды (зарплата, дата появления вакансии, ответ HR). `pick` достаёт ключ записи,
    `cmp` сравнивает два НЕПУСТЫХ ключа. Пусто — это `null`/`undefined` или '', но НЕ валидный

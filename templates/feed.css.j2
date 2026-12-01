@@ -171,6 +171,9 @@ header h1 { font-size: var(--fs-xl); color: var(--title); }
 /* [hidden] не сработал бы сам: display:flex выше специфичнее UA-стиля */
 .filter-bar[hidden] { display: none; }
 .filter-group { display: flex; flex-direction: column; gap: 6px; }
+/* То же для группы-фасета: hidden ставит main.js при выборе портала без стран,
+   но display:flex выше перебивал UA-стиль, и группа оставалась на экране. */
+.filter-group[hidden] { display: none; }
 .filter-label {
   font-size: 0.72rem;
   color: var(--muted);

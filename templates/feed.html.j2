@@ -31,7 +31,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Лента вакансий</title>
-<link rel="stylesheet" href="feed.css">
+<link rel="stylesheet" href="feed.css?v={{ feed_js_version }}">
 {% include "theme-init.html.j2" %}
 </head>
 <body>
@@ -138,11 +138,12 @@
   <!-- Страна/регион найма. Мультивыбор, как язык/роль: внутри выбранных — OR,
        с остальными фильтрами — AND. Пустое значение — «Не указано»: портал не назвал
        страну (hh/ATS) или это удалёнка без ограничения («Anywhere»). -->
-  <div class="filter-group">
+  <div class="filter-group" id="country-group">
     <span class="filter-label">Страна</span>
     <details class="multi-sel pick-sel" id="country-sel">
       <summary id="country-summary">все</summary>
       <div class="multi-sel-body lang-grid">
+        <button type="button" class="sched-btn country-clear" id="country-clear">Снять все</button>
         {% for country in countries %}
         <label class="lang-label"><input type="checkbox" class="country-cb" value="{{ country }}">{{ country }}</label>
         {% endfor %}
@@ -278,7 +279,7 @@
 
 <!-- Данные вынесены из HTML: feed-data.js (карточки) грузится отдельно,
      описания (feed-desc.js) — лениво при клике. HTML остаётся лёгким каркасом. -->
-<script src="feed-data.js"></script>
-<script src="feed.js"></script>
+<script src="feed-data.js?v={{ feed_js_version }}"></script>
+<script src="feed.js?v={{ feed_js_version }}"></script>
 </body>
 </html>

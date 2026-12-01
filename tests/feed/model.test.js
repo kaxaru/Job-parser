@@ -7,7 +7,7 @@ import { describe, it } from 'node:test';
 import {
   APPLY_LABELS,
   SCHED_LABELS,
-  ageColor, appliedInRange, cardPaint, cardColor, cardTone, chatAgeLabel, cityMatches, convert,
+  ageColor, appliedInRange, cardPaint, cardColor, cardTone, chatAgeLabel, citiesForSource, cityMatches, convert,
   countActiveFilters, esc, filterVacancies, fmtK, fmtSal, fmtSalMulti, hashId, isFrozenChat, isRemoteLike,
   matchColor, matchInk,
   safeUrl,
@@ -259,6 +259,28 @@ describe('cityMatches — выпадающий список городов с п
     assert.deepEqual(filterVacancies(data, flt({ city: 'моск' })).map(v => v.id), ['m', 'mk']);
     assert.deepEqual(
       filterVacancies(data, flt({ city: 'Москва', cityExact: true })).map(v => v.id), ['m']);
+  });
+});
+
+describe('citiesForSource — города в подсказке зависят от портала', () => {
+  const data = [
+    vac({ id: 'h1', source: 'hh', city: 'Москва' }),
+    vac({ id: 'h2', source: 'hh', city: 'Казань' }),
+    vac({ id: 't1', source: 'talanto', city: 'Aachen' }),
+    vac({ id: 't2', source: 'talanto', city: 'Москва' }),
+    vac({ id: 'h3', source: 'hh', city: '' }),
+  ];
+  it('для all — все непустые города без дублей', () => {
+    assert.deepEqual(citiesForSource(data), ['Aachen', 'Казань', 'Москва']);
+  });
+  it('для hh — только его города, без глобальных', () => {
+    assert.deepEqual(citiesForSource(data, 'hh'), ['Казань', 'Москва']);
+  });
+  it('для talanto — только его города, Москва не задваивается', () => {
+    assert.deepEqual(citiesForSource(data, 'talanto'), ['Aachen', 'Москва']);
+  });
+  it('портал без вакансий даёт пустой список', () => {
+    assert.deepEqual(citiesForSource(data, 'getmatch'), []);
   });
 });
 

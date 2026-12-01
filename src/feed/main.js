@@ -8,7 +8,7 @@ import {
   pullJson, pushServer, saveLocal,
 } from './marks.js';
 import {
-  APPLY_LABELS, abCompare, abText, appliedInRange, cardPaint, collectNotice, convert,
+  APPLY_LABELS, abCompare, abText, appliedInRange, cardPaint, citiesForSource, collectNotice, convert,
   countActiveFilters, crmStats,
   effectiveApplied, effectiveChat, effectiveStatus, esc, fmtK, isPersonalChat, journalById,
   pickSummary, pulseLine, syntheticCard, waitingByAccount,
@@ -20,9 +20,6 @@ import {
 } from './view.js';
 
 const V_MAP = Object.fromEntries(VACANCIES.map(v => [v.id, v]));
-/* Канон городов из выдачи: отличает выбор из списка (точное совпадение) от набранной вручную
-   подстроки — иначе выбранная «Москва» тянула бы ещё и «Московский». */
-const CITY_SET = new Set(VACANCIES.map(v => v.city).filter(Boolean));
 
 const CUR_DEFAULT = 'RUB';   /* дефолтный набор валют показа — одна валюта; см. блок «Валюты» ниже */
 
@@ -55,6 +52,22 @@ const store = createStore({
   accountFilter: new Set(),  /* коды аккаунтов hh.ru — мультиселект профилей (RFC-004); пусто = все */
   search: [],
 });
+
+/* Браузер восстанавливает значение <select> после reload БЕЗ change-события: в сторе
+   оставался старый дефолт, а на экране уже стоял выбранный портал. Для страны это
+   критично — группа не знала, что выбран hh/habr, и показывала весь мир. Восстановление
+   бывает и ПОСЛЕ выполнения скрипта, поэтому синхронизируем ещё на pageshow/load и
+   следующим тиком. */
+function syncRestoredSelects() {
+  for (const [id, key] of [['source-sel', 'source'], ['sched-sel', 'schedule']]) {
+    const sel = document.getElementById(id);
+    if (sel && sel.value !== store.get()[key]) store.update({ [key]: sel.value });
+  }
+}
+syncRestoredSelects();
+window.addEventListener('pageshow', syncRestoredSelects);
+window.addEventListener('load', syncRestoredSelects);
+setTimeout(syncRestoredSelects, 0);
 
 store.subscribe(render);   /* View перерисовывает список на изменение состояния */
 
@@ -178,6 +191,77 @@ for (const [selector, key] of CHECK_GROUPS) {
     });
   });
 }
+
+/* Снять все страны одним кликом: в фасете 300+ значений, искать выбранные по одному
+   в раскрытом списке неудобно. Кнопка не трогает остальные фильтры. */
+const countryClear = document.getElementById('country-clear');
+if (countryClear) countryClear.addEventListener('click', () => {
+  document.querySelectorAll('.country-cb').forEach(cb => { cb.checked = false; });
+  store.update({ countries: new Set() });
+});
+
+/* Страна зависит от выбранного портала: у hh/habr структурной страны нет, и 300 стран
+   в фасете там — ложный выбор. Скрываем группу, если у портала стран нет вообще, и
+   оставляем только те страны, которые этот портал реально отдал. Выбранные значения,
+   которых нет у нового портала, снимаем — иначе фильтр молча даёт ноль. */
+const countryGroup = document.getElementById('country-group');
+const countryBoxes = [...document.querySelectorAll('.country-cb')];
+const countryBoxByValue = new Map(countryBoxes.map(cb => [cb.value, cb]));
+const countryLabels = new Map(
+  countryBoxes.map(cb => [cb.value, cb.closest('label')]).filter(([, label]) => label));
+let lastCountrySource = store.get().source;
+let syncingCountries = false;
+
+function syncCountryOptions() {
+  if (!countryGroup || syncingCountries) return;
+  syncingCountries = true;
+  try {
+    const source = store.get().source;
+    const available = new Set();
+    let unknown = false;
+    for (const v of VACANCIES) {
+      if (source !== 'all' && v.source !== source) continue;
+      const cs = v.countries || [];
+      if (!cs.length) { unknown = true; continue; }
+      for (const c of cs) if (countryLabels.has(c)) available.add(c);
+    }
+    /* Пустой available = у портала стран нет вовсе (hh, habr): группа не имеет смысла,
+       даже пункт «Не указано» здесь отфильтровал бы весь портал. */
+    const visible = available.size > 0;
+    countryGroup.hidden = !visible;
+    for (const [value, label] of countryLabels) {
+      label.hidden = !visible || (value === ''
+        ? !unknown
+        : !available.has(value));
+    }
+    const selected = store.get().countries;
+    const next = new Set();
+    for (const c of selected) {
+      if (c === '' ? (visible && unknown) : (visible && available.has(c))) next.add(c);
+    }
+    const changed = next.size !== selected.size
+      || [...next].some(c => !selected.has(c));
+    if (changed) {
+      for (const c of selected) {
+        if (!next.has(c)) {
+          const cb = countryBoxByValue.get(c);
+          if (cb) cb.checked = false;
+        }
+      }
+      store.update({ countries: next });
+    }
+  } finally {
+    syncingCountries = false;
+  }
+}
+
+store.subscribe(s => {
+  if (s.source !== lastCountrySource) {
+    lastCountrySource = s.source;
+    syncCountryOptions();
+  }
+});
+syncCountryOptions();
 
 /* Подписи свёрнутых выпадашек «Язык»/«Роль» (24.09.2026: пилюли ушли в выпадающие списки).
    Порядок — разметки; источник выбора — стор, поэтому подпись верна и после сброса фильтров. */
@@ -344,17 +428,51 @@ for (const [attr, key] of PILL_GROUPS) {
   });
 }
 
+/* Город тоже зависит от портала: в общем списке к hh подмешивались города talanto/ATS
+   (Aachen, AU-Sydney), выбрать их при фильтре hh было нельзя — получался ноль. Список
+   перестраиваем по VACANCIES выбранного source; выбранный из списка город, которого у
+   нового портала нет, снимаем, как и страну. Набранный вручную фрагмент не трогаем. */
+const cityInput = document.getElementById('city-inp');
+const cityList = document.getElementById('city-list');
+let citySet = new Set();
+let lastCitySource = null;
+
+function syncCityOptions() {
+  const source = store.get().source;
+  if (source === lastCitySource) return;
+  lastCitySource = source;
+  const cities = citiesForSource(VACANCIES, source);
+  citySet = new Set(cities);
+  if (cityList) {
+    cityList.replaceChildren(...cities.map(city => {
+      const option = document.createElement('option');
+      option.value = city;
+      return option;
+    }));
+  }
+  const { city, cityExact } = store.get();
+  if (cityExact && city && !citySet.has(city)) {
+    if (cityInput) cityInput.value = '';
+    store.update({ city: '', cityExact: false });
+  }
+}
+
+store.subscribe(s => {
+  if (s.source !== lastCitySource) syncCityOptions();
+});
+syncCityOptions();
+
 /* Город: выбор из datalist даёт ТОЧНОЕ имя (cityExact), свободный ввод — поиск по подстроке
    («сан» -> Санкт-Петербург). Дебаунс как у поиска: ре-фильтр идёт по всей выдаче. */
 (() => {
-  const inp = document.getElementById('city-inp');
+  const inp = cityInput;
   if (!inp) return;
   let t = null;
   inp.addEventListener('input', () => {
     clearTimeout(t);
     t = setTimeout(() => {
       const city = inp.value.trim();
-      store.update({ city, cityExact: CITY_SET.has(city) });
+      store.update({ city, cityExact: citySet.has(city) });
     }, 150);
   });
 })();
