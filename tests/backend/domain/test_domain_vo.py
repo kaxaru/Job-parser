@@ -6,6 +6,7 @@ import pytest
 from hrwork.domain.experience import Experience
 from hrwork.domain.freshness import FreshnessClass
 from hrwork.domain.models import Vacancy
+from hrwork.domain.parsing import build_vacancy, parse_vacancy
 from hrwork.domain.salary import Salary
 from hrwork.domain.schedule import REMOTE_LIKE_CODES, Schedule
 
@@ -19,6 +20,13 @@ def _vac(**kw):
     base = dict(id="1", name="x", city="М", city_id="1", salary=None,
                 experience=None, schedule=Schedule.OFFICE)
     return Vacancy(**{**base, **kw})
+
+
+def _built(salary: Salary | None) -> Vacancy:
+    return build_vacancy(vid="1", name="Python Developer", city="М", city_id="1",
+                         salary=salary, experience=None, schedule=Schedule.OFFICE,
+                         detect_text="Python Developer", employer="",
+                         created_at=None, published_at=None, responses=None, source="hh")
 
 
 def test_schedule_from_hh_and_hirify_priority():
@@ -151,6 +159,35 @@ def test_salary_net_keeps_zero_bound(raw, expected):
 ])
 def test_salary_net_rounds_and_does_not_truncate(raw, expected):
     assert Salary.from_raw(raw).net_triple() == expected
+
+
+def test_build_vacancy_converts_gross_salary_to_net():
+    # P3.2: `repository.py::_to_dict` пишет gross:false всегда, поэтому gross, дошедший до
+    # Vacancy, легализовался бы на диске как net без вычета 13 % — медианы завышены на НДФЛ.
+    # Ожидаемое — литералом из спецификации: 200 000 × 0.87 = 174 000, 300 000 × 0.87 = 261 000.
+    v = _built(Salary(200_000, 300_000, "RUR", gross=True))
+    assert (v.salary.frm, v.salary.to, v.salary.mid, v.salary.gross) == (
+        174_000, 261_000, 217_500, False)
+
+
+def test_build_vacancy_keeps_net_salary_untouched():
+    # уже net -> повторного вычета нет (иначе 174 000 превратились бы в 151 380)
+    v = _built(Salary(174_000, 261_000, "RUR", gross=False))
+    assert (v.salary.frm, v.salary.to, v.salary.mid, v.salary.gross) == (
+        174_000, 261_000, 217_500, False)
+
+
+def test_build_vacancy_passes_missing_salary_as_none():
+    assert _built(None).salary is None
+
+
+def test_parse_vacancy_gross_raw_is_net_in_model():
+    # тот же инвариант на persisted-пути: gross из raw вычитается ровно один раз
+    v = parse_vacancy({"id": "1", "name": "Python Developer",
+                       "salary": {"from": 200_000, "to": 300_000,
+                                  "currency": "RUR", "gross": True},
+                       "experience": {"id": ""}, "schedule": {"id": "remote"}})
+    assert (v.salary.frm, v.salary.to, v.salary.gross) == (174_000, 261_000, False)
 
 
 def test_freshness_class_single_source():

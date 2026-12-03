@@ -146,21 +146,38 @@ def _record_from_search_item(item: dict[str, Any], *, city: str, city_id: str) -
     sig = pub.get("$") or pub.get("@timestamp") or item.get("creationTime") or ""
     return VacancyRecord(vacancy=vac, url=(item.get("links") or {}).get("desktop", ""),
                          sig=sig,                               # enriched=False, описание пусто
+                         detect_text=name,                      # ровно то, что ушло в детект
                          portal_employment=portal_emp)          # переживёт правку словаря форм
 
 
 def _rebuild_techs(rec: VacancyRecord) -> None:
     """Пере-собрать techs/role из ПОЛНОГО текста карточки (тайтл + requirement), сохранив
-    прочие доменные поля. Нужно, т.к. в стадии 1 requirement пуст (стек в карточке, стадия 2)."""
+    прочие доменные поля. Нужно, т.к. в стадии 1 requirement пуст (стек в карточке, стадия 2).
+
+    Пересборка — не повод терять то, что запись уже знает: `hh.py enrich` прогоняет ВСЕ
+    записи кеша, включая чужие (hirify/getmatch/…), и пересборка по тексту карточки hh
+    обнуляла бы их страны найма и формы оформления (`_countries`/`_emp` в raw). Поэтому
+    `countries` переносятся как есть, а `employment` — ОБЪЕДИНЕНИЕ уже установленных форм
+    с полем портала и найденными в тексте: поле hh и текстовая детекция дополняют друг
+    друга, но и чужой payload не затирается."""
     v = rec.vacancy
-    rec.vacancy = build_vacancy(
+    # Точный текст детекции этой пересборки: сохраняем его в записи, чтобы при следующей
+    # загрузке (после смены `_dv`/`_ev`) стек/формы считались по тому же полному тексту,
+    # а не по усечённому `requirement` (P2.8).
+    detect_text = v.name + " " + rec.requirement
+    rebuilt = build_vacancy(
         vid=v.id, name=v.name, city=v.city, city_id=v.city_id, salary=v.salary,
         experience=v.experience, schedule=v.schedule,
-        detect_text=v.name + " " + rec.requirement,
+        detect_text=detect_text,
         employer=v.employer, created_at=v.created_at, published_at=v.published_at,
         responses=v.responses, source=v.source,
         employment_field=rec.portal_employment,   # ответ поля портала не теряется при пересборке
+        countries=v.countries,                    # страны найма — из payload'а источника
     )
+    found = {*v.employment, *rebuilt.employment}
+    rebuilt.employment = tuple(emp for emp in Employment if emp in found)
+    rec.vacancy = rebuilt
+    rec.detect_text = detect_text
 
 
 class HHHtmlClient:

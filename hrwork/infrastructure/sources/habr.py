@@ -211,6 +211,9 @@ def _normalize(it: dict[str, Any], desc_html: str = "",
     divisions = _titles(it, "divisions")
     desc = desc_html or ""
     published = _published(it)
+    # Навыки и специализации — структурные поля портала; описание добавляет то, чего
+    # в них нет (контекст стека), но его может не быть у необогащённой карточки.
+    detect_text = " ".join([name, *skills, *divisions, strip_html(desc)])
     vac = build_vacancy(
         vid=f"{SOURCE}_{it.get('id')}",
         name=name,
@@ -222,9 +225,7 @@ def _normalize(it: dict[str, Any], desc_html: str = "",
             (it.get("salaryQualification") or {}).get("title"),
         ]),
         schedule=Schedule.REMOTE if it.get("remoteWork") else Schedule.OFFICE,
-        # Навыки и специализации — структурные поля портала; описание добавляет то, чего
-        # в них нет (контекст стека), но его может не быть у необогащённой карточки.
-        detect_text=" ".join([name, *skills, *divisions, strip_html(desc)]),
+        detect_text=detect_text,
         employer=str((it.get("company") or {}).get("title") or ""),
         created_at=published,
         published_at=published,
@@ -239,6 +240,7 @@ def _normalize(it: dict[str, Any], desc_html: str = "",
         url=f"{SITE}{href}" if href.startswith("/") else href,
         description_html=desc,
         requirement=_requirement(it, skills, divisions),
+        detect_text=detect_text,
         sig=_sig(it),
         enriched=enriched,
         enriched_at=at,

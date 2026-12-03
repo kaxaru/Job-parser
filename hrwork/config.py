@@ -183,10 +183,15 @@ CURL_MAX_TIME = int(os.getenv('CURL_MAX_TIME', '25'))          # таймаут 
 HTTP_BACKEND = os.getenv('HTTP_BACKEND', 'curl').strip().lower()
 HIRIFY_PAGE_CONCURRENCY = int(os.getenv('HIRIFY_PAGE_CONCURRENCY', '10'))   # параллельных страниц списка
 HIRIFY_ENRICH_CONCURRENCY = int(os.getenv('HIRIFY_ENRICH_CONCURRENCY', '8'))  # параллельных /slug
-# Анонимный API отдаёт по 20 записей, а лимит — 300 запросов / 14 ч. При 100 на страницу
-# полный срез (~34.5k) требует ~345 запросов: почти в лимит, и каждый лишний запрос
-# обходится дороже. Потолок портала — 100; больше он игнорирует.
+# 03.12.2026: портал ИГНОРИРУЕТ запрошенный размер — при per_page=100 живой ответ отдаёт
+# ~15 записей на страницу (total=35580, last_page=2000). Здесь остаётся ЗАПРОШЕННЫЙ размер;
+# фактический выводится из ответа (hirify.py::_list_geometry), а не предполагается.
 HIRIFY_PER_PAGE = int(os.getenv('HIRIFY_PER_PAGE', '100'))
+# Потолок обхода — страховка от кривого last_page. Замер 03.12.2026: 35 580 записей при
+# ~15 на страницу = ~2372 страницы, дефолт покрывает срез целиком. Практический предел
+# раньше ставит квота: 300 запросов / 14 ч (~464 страницы по логу), дальше 429 и частичный
+# срез; при упоре в этот потолок источник пишет WARNING с расчётом.
+HIRIFY_MAX_PAGES = int(os.getenv('HIRIFY_MAX_PAGES', '2500'))
 # talanto.work — публичный JSON-API (limit/offset). Без period — все активные (~40k);
 # period=month срезал бы до ~22k, но свежесть и так фильтруют fresh/ghost-классы.
 TALANTO_PARAMS = os.getenv('TALANTO_PARAMS', 'limit=100&sort=newest')
@@ -302,10 +307,8 @@ SMARTRECRUITERS_PAGE_SIZE = int(os.getenv('SMARTRECRUITERS_PAGE_SIZE', '100'))  
 # раздувают время и риск троттлинга, а карточка без описания остаётся пригодной
 # (enriched=False). Упор в лимит виден в логе, а не маскируется.
 SMARTRECRUITERS_ENRICH_MAX = int(os.getenv('SMARTRECRUITERS_ENRICH_MAX', '300'))
-# Детали запускаются пачками, а не все 300 сразу: портал троттлит после серии запросов,
-# и зависшая пачка не должна держать весь сбор. 60 с — потолок фазы описаний; остальные
-# карточки остаются с enriched=False и видны в WARNING.
-SMARTRECRUITERS_DETAIL_BATCH = int(os.getenv('SMARTRECRUITERS_DETAIL_BATCH', '8'))
+# Детали идут через общий enrich_with_cache и общий на все борды 60-секундный потолок
+# фазы; остальные карточки остаются с enriched=False и видны в WARNING.
 SMARTRECRUITERS_ENRICH_SECONDS = int(
     os.getenv('SMARTRECRUITERS_ENRICH_SECONDS', '60'))
 # Свой таймаут детали: общий ATS_MAX_TIME=120 с рассчитан на мегабайтный список борда,
@@ -464,8 +467,52 @@ try:
            if _RESUME_FILE.exists() else _RESUME_DEFAULT)
 except (json.JSONDecodeError, OSError):
     _rp = _RESUME_DEFAULT
-RESUME_CORE = _rp["core"]            # технологии-ядро (нужна хотя бы одна) — показ/отклик
-RESUME_EXP_IDS = _rp["exp_ids"]      # допустимый опыт (raw id, см. EXP_LABELS)
+
+
+def _profile_type(raw: object) -> str:
+    """Значение профиля для сообщения: у списка важен не контейнер, а нестроковый элемент."""
+    if isinstance(raw, list):
+        return "список с нестроковым элементом"
+    return type(raw).__name__
+
+
+def _profile_string_list(key: str, default: list[str]) -> list[str]:
+    """Строгий СПИСОК СТРОК из профиля; ключа нет -> копия `default`.
+
+    Отличие от `_profile_list` (ниже) — проверка элементов. Там `str(x)` приводит число к
+    строке, так area id города можно писать без кавычек; здесь нестроковый элемент — это
+    забытые кавычки, и превращать `123` в `"123"` значит молча искать не то в тексте
+    вакансии. ПУСТОЙ СПИСОК значим и в дефолт не проваливается (контракт `_profile_list`).
+    Профиль пишет человек: чужой тип — предупреждение и дефолт, а не падение."""
+    raw = _rp.get(key)
+    if raw is None:
+        return list(default)
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        log.warning("resume_profile.{}: ожидался список строк, получено {} — беру значение "
+                    "по умолчанию", key, _profile_type(raw))
+        return list(default)
+    return list(raw)
+
+
+def _profile_optional_string_list(key: str) -> list[str] | None:
+    """Необязательный список строк; ключа нет -> None («ограничения нет»).
+
+    Здесь НЕЛЬЗЯ отдавать пустой список на чужом типе: в `apply_roles` `[]` значит
+    «не откликаться никуда» (`frozenset()` отсекает весь пул), в `developer_title_words` —
+    «Разработчик не проходит никогда» (регекс `(?!)`). Опечатка в профиле обязана ослаблять
+    правило до «не задано», а не переворачивать его в противоположный запрет."""
+    raw = _rp.get(key)
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        log.warning("resume_profile.{}: ожидался список строк, получено {} — правило не "
+                    "применяю", key, _profile_type(raw))
+        return None
+    return list(raw)
+
+
+RESUME_CORE = _profile_string_list("core", _RESUME_DEFAULT["core"])    # ядро: показ/отклик
+RESUME_EXP_IDS = _profile_string_list("exp_ids", _RESUME_DEFAULT["exp_ids"])  # опыт (см. EXP_LABELS)
 
 # ─── Имя владельца ────────────────────────────────────────────────────────────────────
 # Нужно только распознаванию персонализации: работодатели начинают письмо «<Имя>, здравствуйте»,
@@ -536,13 +583,34 @@ def _profile_map(key: str, default: dict[str, float]) -> dict[str, float]:
 
 def _stack_tiers() -> dict[str, float]:
     """Ярусы -> плоская карта «тех: вес». Профиль задаёт СПИСКИ ИМЁН по ярусам, вес яруса
-    известен коду: человек не должен подбирать числа, чтобы поправить свой стек."""
+    известен коду: человек не должен подбирать числа, чтобы поправить свой стек.
+
+    Значение яруса проверяется: строка вместо списка (забытые скобки) раньше обходилась
+    посимвольно, и «Python» превращался в шесть техов-букв с весом яруса — стек профиля
+    молча исчезал. Битый ярус берёт дефолт СВОЕГО яруса; остальные остаются как заданы."""
     src = _rp.get("stack_tiers")
-    tiers = src if isinstance(src, dict) else _RESUME_STACK_DEFAULT
+    if src is None:
+        tiers: dict[str, list[str]] = _RESUME_STACK_DEFAULT
+    elif not isinstance(src, dict):
+        log.warning("resume_profile.stack_tiers: ожидался словарь «ярус: список технологий», "
+                    "получено {} — беру значение по умолчанию", type(src).__name__)
+        tiers = _RESUME_STACK_DEFAULT
+    else:
+        tiers = {}
+        for tier in _STACK_TIER_WEIGHTS:
+            if tier not in src:
+                continue
+            techs = src[tier]
+            if not isinstance(techs, list) or not all(isinstance(x, str) for x in techs):
+                log.warning("resume_profile.stack_tiers.{}: ожидался список строк, получено {} "
+                            "— беру ярус по умолчанию", tier, _profile_type(techs))
+                tiers[tier] = _RESUME_STACK_DEFAULT[tier]
+                continue
+            tiers[tier] = techs
     out: dict[str, float] = {}
     for tier, weight in _STACK_TIER_WEIGHTS.items():
-        for tech in (tiers.get(tier) or []):
-            out[str(tech)] = weight
+        for tech in tiers.get(tier) or []:
+            out[tech] = weight
     return out or dict.fromkeys(RESUME_CORE, 1.0)
 
 
@@ -649,7 +717,7 @@ _OFFICE_CITIES_DEFAULT = ["Москва", "Санкт-Петербург"]
 # позиции, куда откликаться уместно, но задирать сам профиль нельзя — поедет процент матча.
 _EXTRA_EXP_IDS_DEFAULT = ["between3And6"]
 
-APPLY_CORE_WIDE = set(_profile_list("core_wide", _CORE_WIDE_DEFAULT))
+APPLY_CORE_WIDE = set(_profile_string_list("core_wide", _CORE_WIDE_DEFAULT))
 APPLY_OFFICE_CITIES = set(_profile_list("office_cities", _OFFICE_CITIES_DEFAULT))
 APPLY_EXTRA_EXP_IDS = _profile_list("extra_exp_ids", _EXTRA_EXP_IDS_DEFAULT)
 # Принимать ГИБРИД (Schedule.HYBRID, «flexible») в ЛЮБОМ городе как удалёнку (RFC-004). Ключа
@@ -660,14 +728,15 @@ APPLY_ACCEPT_HYBRID = bool(_rp.get("accept_hybrid", False))
 # Белый список ролей под автоотклик — ярлыки `Role.label` (RFC-004). Ключа нет -> None, то есть
 # без ограничения: так живёт основной профиль. Второй аккаунт сужает отбор до своих ролей
 # («Backend», «Разработчик», «GenAI»). Неизвестный ярлык валит импорт candidates.py (строгий
-# разбор своей константы), а не молча выключает роль.
-APPLY_ROLES: list[str] | None = (_profile_list("apply_roles", []) if "apply_roles" in _rp else None)
+# разбор своей константы), а не молча выключает роль. Строка вместо списка — тоже None
+# (предупреждение): опечатка не имеет права превратиться в пустой белый список «ничего нельзя».
+APPLY_ROLES: list[str] | None = _profile_optional_string_list("apply_roles")
 # Слова, одно из которых обязано стоять в тайтле вакансии с ролью «Разработчик» (RFC-004).
 # Эта роль — фолбэк детектора: тайтл роль не назвал, а язык нашёлся в описании. У второго
 # аккаунта так в пул шли «Senior Ceph Engineer» и «Marketing Analytics» (замер 15.09.2026: 8 из 12).
 # Ключа нет -> None, проверки нет (основной профиль). Формат — как у blacklists: слова, `*` в конце.
-APPLY_DEVELOPER_TITLE_WORDS: list[str] | None = (
-    _profile_list("developer_title_words", []) if "developer_title_words" in _rp else None)
+# Строка вместо списка — None (предупреждение), а не регекс `(?!)`, отсекающий всех «Разработчиков».
+APPLY_DEVELOPER_TITLE_WORDS: list[str] | None = _profile_optional_string_list("developer_title_words")
 
 # ── Официальный API hh.ru (второй путь рядом с браузерным) ───────────────────────────
 # Проверено 28.07: api.hh.ru НЕ закрыт DDoS-Guard, как считалось при написании

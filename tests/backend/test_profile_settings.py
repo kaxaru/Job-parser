@@ -9,6 +9,9 @@
 модуля), поэтому здесь подменяется словарь, а не файл на диске.
 """
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -69,6 +72,196 @@ def test_empty_list_falls_back_when_emptiness_is_meaningless(profile):
 def test_explicit_values_win_in_both_contracts(profile):
     profile({"search_queries": ["go разработчик"]})
     assert C._profile_list_or_default("search_queries", ["python"]) == ["go разработчик"]
+
+
+# ═══ P2.9: чужой тип значения не переворачивает правило в «запрещено всё» ═════════════
+# Профиль пишет человек, и строка вместо списка — самая частая опечатка. Раньше
+# `"apply_roles": "Backend"` уходило в `_profile_list(key, [])` -> `[]` -> `frozenset()` в
+# candidates.py, то есть отсекался ВЕСЬ пул; `developer_title_words` так же давал регекс
+# `(?!)`, отсекающий каждого «Разработчика». Направление фолбэка здесь принципиально:
+# у необязательного списка «не задано» = None (без ограничения), а не пустой список (запрет).
+# Пустой список, написанный ЯВНО, остаётся значимым: это настройка «ничего не разрешаю».
+
+@pytest.mark.parametrize("key, message", [
+    ("apply_roles",
+     "resume_profile.apply_roles: ожидался список строк, получено str — правило не применяю"),
+    ("developer_title_words",
+     "resume_profile.developer_title_words: ожидался список строк, получено str — "
+     "правило не применяю"),
+])
+def test_string_instead_of_list_for_optional_key_means_not_set(key, message, profile, log_lines):
+    profile({key: "Backend"})
+    assert C._profile_optional_string_list(key) is None
+    assert log_lines == [message]
+
+
+def test_empty_optional_list_stays_a_meaningful_allowlist(profile):
+    profile({"apply_roles": []})
+    assert C._profile_optional_string_list("apply_roles") == []
+
+
+def test_absent_optional_list_means_unrestricted(profile):
+    profile({})
+    assert C._profile_optional_string_list("apply_roles") is None
+
+
+@pytest.mark.parametrize("key", ["core", "exp_ids", "core_wide"])
+def test_string_instead_of_list_for_strict_key_uses_the_default(key, profile, log_lines):
+    profile({key: "Python"})
+    assert C._profile_string_list(key, ["default"]) == ["default"]
+    assert log_lines == [f"resume_profile.{key}: ожидался список строк, получено str — "
+                        "беру значение по умолчанию"]
+
+
+def test_non_string_element_is_not_coerced_into_a_techname(profile, log_lines):
+    """`_profile_list` приводит элементы к строке (area id пишут числом), но в стеке и
+    опыте нестроковый элемент — забытые кавычки. `"123"` не тех и не код опыта, и
+    превращать его туда нельзя: предупреждение и дефолт."""
+    profile({"core": ["Python", 3]})
+    assert C._profile_string_list("core", ["Python", "FastAPI"]) == ["Python", "FastAPI"]
+    assert log_lines == ["resume_profile.core: ожидался список строк, получено список с "
+                        "нестроковым элементом — беру значение по умолчанию"]
+
+
+def test_string_stack_tier_falls_back_to_that_tier_default(profile, log_lines):
+    """Строка вместо списка техов раньше обходилась ПОСИМВОЛЬНО: «Python» давал шесть
+    техов-букв с весом яруса, а настоящий стек профиля молча исчезал. Битый ярус берёт
+    дефолт СВОЕГО яруса, остальные остаются как заданы (пустой — значим и остаётся пустым)."""
+    profile({"stack_tiers": {"core": "Python", "adjacent": ["Django"], "background": []}})
+    assert C._stack_tiers() == {
+        "Python": 1.0, "FastAPI": 1.0, "SQLAlchemy": 1.0, "Alembic": 1.0,
+        "PostgreSQL": 1.0, "Redis": 1.0, "RabbitMQ": 1.0, "Kafka": 1.0,
+        "ClickHouse": 1.0, "MySQL": 1.0, "Airflow": 1.0, "Celery": 1.0,
+        "Django": 0.5,
+    }
+    assert log_lines == ["resume_profile.stack_tiers.core: ожидался список строк, получено "
+                        "str — беру ярус по умолчанию"]
+
+
+def test_non_dict_stack_tiers_falls_back_to_the_full_default(profile, log_lines):
+    profile({"stack_tiers": ["Python"]})
+    tiers = C._stack_tiers()
+    assert (tiers["Python"], tiers["Django"], tiers["Docker"]) == (1.0, 0.5, 0.2)
+    assert len(tiers) == 31
+    assert log_lines == ["resume_profile.stack_tiers: ожидался словарь «ярус: список "
+                        "технологий», получено list — беру значение по умолчанию"]
+
+
+# ── Сквозная проверка: константы config и регексы candidates рождаются на импорте ─────
+# Помощники выше проверены по отдельности, но опасна именно СВЯЗКА: config печёт
+# APPLY_ROLES/APPLY_DEVELOPER_TITLE_WORDS один раз, а candidates.py превращает их в
+# `frozenset()`/`(?!)`. Профиль подкладывается отдельному процессу (config читает файл на
+# импорте), поэтому проверяется настоящий путь сборки, а не повтор выражения в тесте.
+_ROOT = Path(__file__).parents[2]
+
+_PROBE = r"""
+import json, os, pathlib
+
+prof = json.loads(os.environ["PROBE_PROFILE"])
+_real_read_text = pathlib.Path.read_text
+_real_exists = pathlib.Path.exists
+
+def _read_text(self, *args, **kwargs):
+    if self.name == "resume_profile.json":
+        return json.dumps(prof)
+    return _real_read_text(self, *args, **kwargs)
+
+def _exists(self):
+    if self.name == "resume_profile.json":
+        return True
+    return _real_exists(self)
+
+pathlib.Path.read_text = _read_text
+pathlib.Path.exists = _exists
+
+from hrwork import config
+from hrwork.application.apply import candidates
+
+roles = candidates.APPLY_ROLE_SET
+title = candidates.APPLY_DEVELOPER_TITLE
+print("PROBE" + json.dumps({
+    "RESUME_CORE": config.RESUME_CORE,
+    "RESUME_EXP_IDS": config.RESUME_EXP_IDS,
+    "APPLY_CORE_WIDE": sorted(config.APPLY_CORE_WIDE),
+    "APPLY_ROLES": config.APPLY_ROLES,
+    "APPLY_DEVELOPER_TITLE_WORDS": config.APPLY_DEVELOPER_TITLE_WORDS,
+    "APPLY_ROLE_SET": None if roles is None else sorted(r.label for r in roles),
+    "APPLY_DEVELOPER_TITLE": None if title is None else title.pattern,
+    "RESUME_STACK_TIERS": config.RESUME_STACK_TIERS,
+}))
+"""
+
+
+def _probe(raw_profile):
+    """Собрать config+candidates в отдельном процессе на заданном профиле."""
+    env = {k: v for k, v in os.environ.items() if k != "HR_ACCOUNT"}
+    env["PROBE_PROFILE"] = json.dumps(raw_profile)
+    env["PYTHONIOENCODING"] = "utf-8"
+    run = subprocess.run([sys.executable, "-c", _PROBE], cwd=_ROOT, env=env,
+                         capture_output=True, text=True, encoding="utf-8", timeout=120)
+    line = next((ln for ln in run.stdout.splitlines() if ln.startswith("PROBE")), None)
+    assert line is not None, run.stderr[-2000:]
+    return json.loads(line[len("PROBE"):]), run.stderr
+
+
+def test_import_turns_a_string_apply_roles_into_no_restriction():
+    values, stderr = _probe({"apply_roles": "Backend"})
+    assert values["APPLY_ROLES"] is None
+    assert values["APPLY_ROLE_SET"] is None          # пул не отсекается целиком
+    assert ("resume_profile.apply_roles: ожидался список строк, получено str — "
+            "правило не применяю") in stderr
+
+
+def test_import_turns_a_string_developer_title_words_into_no_filter():
+    values, stderr = _probe({"developer_title_words": "Python"})
+    assert values["APPLY_DEVELOPER_TITLE_WORDS"] is None
+    assert values["APPLY_DEVELOPER_TITLE"] is None   # а не регекс `(?!)`
+    assert ("resume_profile.developer_title_words: ожидался список строк, получено str — "
+            "правило не применяю") in stderr
+
+
+def test_import_falls_back_per_stack_tier_on_a_string_value():
+    values, stderr = _probe({"stack_tiers": {"core": "Python",
+                                             "adjacent": ["Django"],
+                                             "background": []}})
+    assert values["RESUME_STACK_TIERS"] == {
+        "Python": 1.0, "FastAPI": 1.0, "SQLAlchemy": 1.0, "Alembic": 1.0,
+        "PostgreSQL": 1.0, "Redis": 1.0, "RabbitMQ": 1.0, "Kafka": 1.0,
+        "ClickHouse": 1.0, "MySQL": 1.0, "Airflow": 1.0, "Celery": 1.0,
+        "Django": 0.5,
+    }
+    assert ("resume_profile.stack_tiers.core: ожидался список строк, получено str — "
+            "беру ярус по умолчанию") in stderr
+
+
+def test_import_falls_back_on_a_string_core_and_exp_ids():
+    values, stderr = _probe({"core": "Python", "exp_ids": "noExperience"})
+    assert (values["RESUME_CORE"], values["RESUME_EXP_IDS"]) == (
+        ["Python", "FastAPI"], ["noExperience", "between1And3"])
+    assert ("resume_profile.core: ожидался список строк, получено str — "
+            "беру значение по умолчанию") in stderr
+    assert ("resume_profile.exp_ids: ожидался список строк, получено str — "
+            "беру значение по умолчанию") in stderr
+
+
+def test_valid_profile_still_produces_the_same_settings():
+    """Регрессия-контроль: строгая проверка не должна трогать корректный профиль."""
+    values, stderr = _probe({
+        "core": ["Go"],
+        "exp_ids": ["between1And3"],
+        "core_wide": ["Django"],
+        "apply_roles": ["Backend", "GenAI"],
+        "developer_title_words": ["python*", "llm"],
+        "stack_tiers": {"core": ["Go"], "adjacent": [], "background": ["Docker"]},
+    })
+    assert (values["RESUME_CORE"], values["RESUME_EXP_IDS"]) == (["Go"], ["between1And3"])
+    assert values["APPLY_CORE_WIDE"] == ["Django"]
+    assert values["APPLY_ROLES"] == ["Backend", "GenAI"]
+    assert values["APPLY_DEVELOPER_TITLE_WORDS"] == ["python*", "llm"]
+    assert values["APPLY_ROLE_SET"] == ["Backend", "GenAI"]
+    assert values["APPLY_DEVELOPER_TITLE"] == r"\bpython|\bllm\b"
+    assert values["RESUME_STACK_TIERS"] == {"Go": 1.0, "Docker": 0.2}
+    assert "resume_profile." not in stderr
 
 
 # ═══ Коды опыта из профиля: опечатка не молчит ════════════════════════════════════════

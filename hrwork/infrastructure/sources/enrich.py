@@ -16,6 +16,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from time import monotonic
 from typing import Any
 
 from hrwork.config import log
@@ -23,6 +24,11 @@ from hrwork.infrastructure import storage
 from hrwork.infrastructure.storage import VacancyRecord
 
 from .base import normalize_each
+
+#: «Карточку не успели запросить»: план исчерпал потолок времени. Отличается от `None`
+#: источника, который означает «запрос БЫЛ и не дал данных»: незапрошенная карточка уходит
+#: в хвост (с протухшим описанием из кеша), а не считается сбоем дозагрузки.
+_NOT_FETCHED = object()
 
 
 @dataclass(frozen=True)
@@ -39,6 +45,11 @@ class EnrichPlan:
     #: «Дозагрузка не дала описания»: пустой ответ карточки — не повод ронять источник,
     #: но повод сказать об этом в логе и подставить протухшее описание из кеша.
     missing: Callable[[Any], bool] | None = None
+    #: Потолок длительности фазы дозагрузки, сек (None — без потолка). Нужен источникам,
+    #: где одна карточка дорога и число бордов не ограничено (smartrecruiters): не
+    #: запрошенные из-за потолка карточки остаются в хвосте и добираются следующим
+    #: прогоном, потому что уже полученные описания лягут в общий кеш.
+    seconds: float | None = None
 
 
 async def enrich_with_cache(
@@ -58,7 +69,9 @@ async def enrich_with_cache(
       шапки, а запись остаётся кандидатом на обновление;
     * бюджет сначала получают никогда-не-обогащённые карточки, потом протухшие;
       стабильная сортировка сохраняет «свежие раньше» внутри групп;
-    * `skip`-карточка не тянется, но попадает в хвост и не исчезает из выдачи.
+    * `skip`-карточка не тянется, но попадает в хвост и не исчезает из выдачи;
+    * потолок `seconds` (если задан) обрывает ЗАПРОСЫ, а не карточки: не успевшие уходят
+      в хвост и добираются следующим прогоном, когда предыдущие уже лежат в кеше.
     """
     cache = storage.load_desc_cache()
     reuse: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -83,13 +96,26 @@ async def enrich_with_cache(
     to_enrich, tail = todo[:plan.budget], todo[plan.budget:]
 
     sem = asyncio.Semaphore(plan.concurrency)
+    started = monotonic()
 
     async def _fetch(it: dict[str, Any]) -> tuple[dict[str, Any], Any]:
         async with sem:
+            # Потолок проверяется ПОСЛЕ получения слота: пока ждали, время могло выйти,
+            # и запрос тогда не начинаем вовсе.
+            if plan.seconds is not None and monotonic() - started >= plan.seconds:
+                return it, _NOT_FETCHED
             return it, await fetch(it)
 
-    fetched = (list(await asyncio.gather(*(_fetch(it) for it in to_enrich)))
-               if to_enrich else [])
+    pairs = (list(await asyncio.gather(*(_fetch(it) for it in to_enrich)))
+             if to_enrich else [])
+    fetched = [(it, full) for it, full in pairs if full is not _NOT_FETCHED]
+    # Не успевшие — не сбой: они не считаются дозагруженными, их доберёт следующий прогон
+    # (уже обогащённые к тому моменту придут из кеша и бюджет не потратят).
+    untried = [it for it, full in pairs if full is _NOT_FETCHED]
+    if untried:
+        log.warning("{}: фаза описаний остановлена по потолку {} с — {} карточек не "
+                    "запрашивались, их доберёт следующий прогон",
+                    plan.source, plan.seconds, len(untried))
     if plan.missing is not None and fetched:
         missing = plan.missing
         missed = sum(1 for _, full in fetched if missing(full))
@@ -122,7 +148,7 @@ async def enrich_with_cache(
     cached_recs = normalize_each(reuse, _from_cache, source=plan.source)
     fetched_recs = normalize_each(fetched, _from_fetched, source=plan.source)
     out = cached_recs + fetched_recs
-    rest = tail + skipped
+    rest = untried + tail + skipped
     kept_stale = sum(1 for it in rest if plan.cache_key(it) in stale)
     out += normalize_each(rest, _from_tail, source=plan.source)
     log.info("{}: собрано {} (кеш {}, дозагружено {}, протухший кеш {}, без описания {})",

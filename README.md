@@ -252,6 +252,7 @@ tier1 — `core` и удалёнка, tier2 — `core_wide` и удалёнка,
 - [`security.md`](docs/security.md) — секреты, XSS, анти-бот, prompt injection
 - [`testing.md`](docs/testing.md) — тесты, pre-commit, критерии приёмки
 - [`nfr.md`](docs/nfr.md) — нефункциональные требования
+- [`backlog.md`](docs/backlog.md) — открытые задачи и порядок работ
 
 Локальные каталоги, в `.gitignore` и в клоне отсутствуют: `docs/audits/` — отчёты аудитов
 (в незакрытых перечислены ещё не починенные дефекты, публиковать такое нельзя);

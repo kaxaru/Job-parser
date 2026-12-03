@@ -10,6 +10,7 @@ import pytest
 
 from hrwork.domain.experience import Experience
 from hrwork.domain.schedule import Schedule
+from hrwork.infrastructure import storage
 from hrwork.infrastructure.sources import smartrecruiters
 
 pytestmark = pytest.mark.usefixtures("apply_defaults")
@@ -49,8 +50,7 @@ def _detail(**kw):
 
 
 def test_smartrecruiters_maps_list_and_detail_to_domain():
-    it = {**_posting(), smartrecruiters._DETAIL_KEY: _detail()}
-    r = smartrecruiters._normalize(it, company="smartrecruiters")
+    r = smartrecruiters._normalize(_posting(), company="smartrecruiters", detail=_detail())
     v = r.vacancy
 
     assert v.id == "smartrecruiters_744000158320111"
@@ -65,8 +65,7 @@ def test_smartrecruiters_maps_list_and_detail_to_domain():
 
 
 def test_smartrecruiters_description_skips_company_blurb():
-    it = {**_posting(), smartrecruiters._DETAIL_KEY: _detail()}
-    r = smartrecruiters._normalize(it, company="smartrecruiters")
+    r = smartrecruiters._normalize(_posting(), company="smartrecruiters", detail=_detail())
 
     assert "Company blurb" not in r.description_html
     assert "Python and FastAPI" in r.description_html
@@ -121,33 +120,155 @@ def test_failed_page_drops_the_whole_board_instead_of_partial(monkeypatch):
 
 
 def test_detail_failure_keeps_the_card(monkeypatch):
+    async def fake_boards(boards, fetch, *, source):
+        return {"acme": [_posting()]}
+
     async def fake_detail(company, posting_id):
         return None
 
+    monkeypatch.setattr(smartrecruiters, "collect_boards_fetch", fake_boards)
     monkeypatch.setattr(smartrecruiters, "_fetch_detail", fake_detail)
+    monkeypatch.setattr(storage, "load_desc_cache", lambda: {})
 
-    out = asyncio.run(smartrecruiters._attach_details("acme", [_posting()]))
+    out = asyncio.run(smartrecruiters.SmartRecruitersSource().collect())
 
-    assert smartrecruiters._DETAIL_KEY not in out[0]
-    assert out[0]["id"] == "744000158320111"
+    assert [r.vacancy.id for r in out] == ["smartrecruiters_744000158320111"]
+    assert out[0].description_html == ""
+    assert out[0].enriched is False
 
 
 def test_detail_enrichment_respects_budget(monkeypatch):
     calls = []
 
+    async def fake_boards(boards, fetch, *, source):
+        return {"acme": [_posting(id=str(i)) for i in range(5)]}
+
     async def fake_detail(company, posting_id):
         calls.append(posting_id)
         return _detail()
 
+    monkeypatch.setattr(smartrecruiters, "collect_boards_fetch", fake_boards)
     monkeypatch.setattr(smartrecruiters, "_fetch_detail", fake_detail)
-    postings = [_posting(id=str(i)) for i in range(5)]
+    monkeypatch.setattr(storage, "load_desc_cache", lambda: {})
+    monkeypatch.setattr(smartrecruiters, "SMARTRECRUITERS_ENRICH_MAX", 2)
 
-    out = asyncio.run(smartrecruiters._attach_details("acme", postings, limit=2))
+    out = asyncio.run(smartrecruiters.SmartRecruitersSource().collect())
 
     assert calls == ["0", "1"]
     assert len(out) == 5
-    assert smartrecruiters._DETAIL_KEY in out[0]
-    assert smartrecruiters._DETAIL_KEY not in out[2]
+    assert [r.enriched for r in out] == [True, True, False, False, False]
+
+
+def test_budget_is_shared_across_boards_by_freshness(monkeypatch):
+    """Бюджет — на ВСЕ борды, а не первому по реестру: свежая карточка второго борда
+    получает деталь раньше старой карточки первого (баг P2.12 — ServiceNow съедал лимит)."""
+    calls = []
+
+    async def fake_boards(boards, fetch, *, source):
+        return {
+            "first": [_posting(id="old", releasedDate="2026-01-01T00:00:00Z")],
+            "second": [_posting(id="new", releasedDate="2026-10-01T00:00:00Z")],
+        }
+
+    async def fake_detail(company, posting_id):
+        calls.append(posting_id)
+        return _detail()
+
+    monkeypatch.setattr(smartrecruiters, "collect_boards_fetch", fake_boards)
+    monkeypatch.setattr(smartrecruiters, "_fetch_detail", fake_detail)
+    monkeypatch.setattr(storage, "load_desc_cache", lambda: {})
+    monkeypatch.setattr(smartrecruiters, "SMARTRECRUITERS_ENRICH_MAX", 1)
+
+    out = asyncio.run(smartrecruiters.SmartRecruitersSource().collect())
+
+    assert calls == ["new"]
+    assert [(r.vacancy.id, r.enriched) for r in out] == [
+        ("smartrecruiters_new", True), ("smartrecruiters_old", False)]
+
+
+def test_hard_non_it_card_is_not_fetched(monkeypatch):
+    """Заведомо не-IT тайтл не тратит деталь (она дорогая), но карточка не теряется из
+    собранного списка — её отсеивает `it_only`, как и раньше."""
+    calls = []
+
+    async def fake_boards(boards, fetch, *, source):
+        return {"acme": [_posting(id="1"), _posting(id="2", name="Бухгалтер")]}
+
+    async def fake_detail(company, posting_id):
+        calls.append(posting_id)
+        return _detail()
+
+    monkeypatch.setattr(smartrecruiters, "collect_boards_fetch", fake_boards)
+    monkeypatch.setattr(smartrecruiters, "_fetch_detail", fake_detail)
+    monkeypatch.setattr(storage, "load_desc_cache", lambda: {})
+
+    out = asyncio.run(smartrecruiters.SmartRecruitersSource().collect())
+
+    assert calls == ["1"]
+    assert [r.vacancy.id for r in out] == ["smartrecruiters_1"]
+
+
+def test_time_budget_stops_the_detail_phase_without_losing_cards(monkeypatch):
+    calls = []
+
+    async def fake_boards(boards, fetch, *, source):
+        return {"acme": [_posting(id=str(i)) for i in range(3)]}
+
+    async def fake_detail(company, posting_id):
+        calls.append(posting_id)
+        return _detail()
+
+    monkeypatch.setattr(smartrecruiters, "collect_boards_fetch", fake_boards)
+    monkeypatch.setattr(smartrecruiters, "_fetch_detail", fake_detail)
+    monkeypatch.setattr(storage, "load_desc_cache", lambda: {})
+    monkeypatch.setattr(smartrecruiters, "SMARTRECRUITERS_ENRICH_SECONDS", 0)
+
+    out = asyncio.run(smartrecruiters.SmartRecruitersSource().collect())
+
+    assert calls == []                       # потолок не пускает запросы вовсе
+    assert len(out) == 3                     # карточки остаются в выдаче
+    assert [r.enriched for r in out] == [False, False, False]
+
+
+def test_second_run_continues_instead_of_re_requesting_enriched_cards(monkeypatch):
+    """Два прогона с бюджетом 2: день 1 обогащает первые две карточки, день 2 — следующие
+    две. Раньше `_attach_details` каждый прогон заново тянул один и тот же хвост, и
+    остальные карточки не обогащались никогда."""
+    calls: list[str] = []
+
+    async def fake_boards(boards, fetch, *, source):
+        return {"acme": [_posting(id=str(i)) for i in range(4)]}
+
+    async def fake_detail(company, posting_id):
+        calls.append(posting_id)
+        return _detail(jobAd={"sections": {
+            "jobDescription": {"text": f"<p>full {posting_id}</p>"}}})
+
+    monkeypatch.setattr(smartrecruiters, "collect_boards_fetch", fake_boards)
+    monkeypatch.setattr(smartrecruiters, "_fetch_detail", fake_detail)
+    monkeypatch.setattr(smartrecruiters, "SMARTRECRUITERS_ENRICH_MAX", 2)
+    monkeypatch.setattr(storage, "load_desc_cache", lambda: {})
+
+    day1 = asyncio.run(smartrecruiters.SmartRecruitersSource().collect())
+
+    assert calls == ["0", "1"]
+    assert [r.enriched for r in day1] == [True, True, False, False]
+
+    # День 2 читает день 1 из общего кеша описаний — ровно так его видит repository.
+    cache = {r.vacancy.id: {"sig": r.sig, "description_html": r.description_html,
+                            "requirement": r.requirement, "at": r.enriched_at}
+             for r in day1 if r.enriched}
+    calls.clear()
+    monkeypatch.setattr(storage, "load_desc_cache", lambda: dict(cache))
+
+    day2 = asyncio.run(smartrecruiters.SmartRecruitersSource().collect())
+
+    assert calls == ["2", "3"]                       # скачанные вчера не перезапрашиваются
+    by_id = {r.vacancy.id: r for r in day2}
+    assert by_id["smartrecruiters_0"].description_html == "<p>full 0</p>"   # из кеша
+    assert by_id["smartrecruiters_1"].description_html == "<p>full 1</p>"
+    assert by_id["smartrecruiters_2"].description_html == "<p>full 2</p>"   # дозагружено
+    assert [r.enriched for r in day2] == [True, True, True, True]
 
 
 def test_collect_normalizes_alive_boards(monkeypatch):
@@ -157,14 +278,16 @@ def test_collect_normalizes_alive_boards(monkeypatch):
         captured.update({"boards": boards, "source": source})
         return {"smartrecruiters": [_posting()]}
 
-    async def fake_details(company, postings, *, limit=None):
-        return [{**it, smartrecruiters._DETAIL_KEY: _detail()} for it in postings]
+    async def fake_detail(company, posting_id):
+        return _detail()
 
     monkeypatch.setattr(smartrecruiters, "collect_boards_fetch", fake_boards)
-    monkeypatch.setattr(smartrecruiters, "_attach_details", fake_details)
+    monkeypatch.setattr(smartrecruiters, "_fetch_detail", fake_detail)
+    monkeypatch.setattr(storage, "load_desc_cache", lambda: {})
 
     out = asyncio.run(smartrecruiters.SmartRecruitersSource().collect())
 
     assert [r.vacancy.id for r in out] == ["smartrecruiters_744000158320111"]
+    assert out[0].enriched is True
     assert captured["source"] == "smartrecruiters"
     assert captured["boards"] == smartrecruiters.SMARTRECRUITERS_BOARDS

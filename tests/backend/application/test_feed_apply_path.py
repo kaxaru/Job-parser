@@ -13,6 +13,8 @@
    безусловно. Клик в ленте при занятом кроне -> запись в очередь -> НАША ошибка при дренаже ->
    исключение проглочено, запись уже удалена: отклика нет, лога нет, в сводке «+1 доп. отклик».
 """
+import datetime
+
 import pytest
 
 from hrwork.application.apply import autoclick
@@ -33,6 +35,8 @@ def journal(monkeypatch):
                         lambda row: rows.append((row.vid, row.name, row.url, row.employer)))
     monkeypatch.setattr(autoclick, "_send_cover_via_chat", lambda *a, **k: True)
     monkeypatch.setattr(autoclick, "_VACANCY_META", {})
+    # Чужие аккаунты — пусто (P2.27): иначе результат зависел бы от taken.json машины.
+    monkeypatch.setattr(autoclick.taken, "taken_by_others", dict)
     return rows
 
 
@@ -90,13 +94,32 @@ def test_feed_apply_never_clicks_a_blocked_employer(journal, blocklist, monkeypa
 
 
 # ── Дренаж очереди ожидания ────────────────────────────────────────────────────────────
+_ROLLING_CAP = 45              # дефолт config.HH_APPLY_ROLLING_CAP
+_UNCONFIRMED_STREAK_MAX = 5    # дефолт config.APPLY_UNCONFIRMED_STREAK_MAX
+
+
+def _recent_applies(n: int) -> list[dict[str, str]]:
+    """n откликов за последний час — база скользящего окна для тестов дренажа."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    return [{"id": f"j{i}", "ts": (now - datetime.timedelta(minutes=i + 1)).isoformat()}
+            for i in range(n)]
+
+
 @pytest.fixture
 def queue(tmp_path, monkeypatch):
-    """Настоящая очередь на диске во временном каталоге + отключённые паузы."""
+    """Настоящая очередь на диске во временном каталоге + отключённые паузы.
+
+    Журнал и чужие аккаунты ИЗОЛИРОВАНЫ (P2.27): иначе дренаж читал бы живой
+    `applied_log.jsonl`, и на машине с полным окном тесты падали бы, не проверяя clamp."""
     monkeypatch.setattr(followup, "PENDING_FILE", tmp_path / "apply_pending.json")
     monkeypatch.setattr(followup, "DATA_DIR", tmp_path)
     monkeypatch.setattr(autoclick.store, "applied_today", lambda: 0)
+    monkeypatch.setattr(autoclick.store, "applied_log", list)
+    monkeypatch.setattr(autoclick.taken, "taken_by_others", dict)
     monkeypatch.setattr(autoclick.time, "sleep", lambda s: None)
+    # Пороги прибиты к ДЕФОЛТАМ: ожидаемые ниже — литералы, а не значения из чужого .env.
+    monkeypatch.setattr(autoclick, "HH_APPLY_ROLLING_CAP", _ROLLING_CAP)
+    monkeypatch.setattr(autoclick, "APPLY_UNCONFIRMED_STREAK_MAX", _UNCONFIRMED_STREAK_MAX)
     return followup
 
 
@@ -219,3 +242,60 @@ def test_drain_drops_a_blocked_employer_without_clicking(queue, journal, blockli
     assert clicks == []
     assert journal == []
     assert queue.load_pending() == []
+
+
+# ── Дренаж: те же потолки, что у батча (P1.5/P2.27) ────────────────────────────────────
+
+def test_drain_does_not_start_when_the_rolling_window_is_full(queue, monkeypatch):
+    """Окно 24ч заполнено -> ни одной попытки, очередь не тронута (P2.27).
+
+    Без изолированного журнала тест зависел бы от живого applied_log.jsonl машины: на полном
+    окне он «проходил» бы, ничего не проверив, а на пустом — молча трогал бы очередь."""
+    for i in ("1", "2"):
+        queue.enqueue_pending(i, f"u{i}", f"n{i}", f"c{i}")
+    monkeypatch.setattr(autoclick.store, "applied_log", lambda: _recent_applies(45))
+    tried = _outcomes(monkeypatch, {"1": "applied", "2": "applied"})
+    assert autoclick._drain_pending(page=None, daily_cap=200) == 0
+    assert tried == []
+    assert sorted(x["id"] for x in queue.load_pending()) == ["1", "2"]
+
+
+def test_unconfirmed_streak_stops_the_drain(queue, monkeypatch):
+    """Тот же предохранитель, что в батче: 5 кликов подряд без ответа HH — стоп (P1.5).
+
+    До правки UNCONFIRMED шёл общим «-> status», и дренаж после батча продолжал кликать в
+    стену. Запись не возвращаем (повтор — ещё один бот-сигнал), остаток очереди не трогаем."""
+    for i in range(1, 8):
+        queue.enqueue_pending(str(i), f"u{i}", f"n{i}", f"c{i}")
+    monkeypatch.setattr(autoclick, "APPLY_UNCONFIRMED_STREAK_MAX", 5)
+    tried = _outcomes(monkeypatch, {str(i): "unconfirmed" for i in range(1, 8)})
+    assert autoclick._drain_pending(page=None, daily_cap=200) == 0
+    assert tried == ["1", "2", "3", "4", "5"]
+    assert sorted(x["id"] for x in queue.load_pending()) == ["6", "7"]
+
+
+@pytest.mark.parametrize("noise", ["form", "already"])
+def test_form_and_already_do_not_reset_the_drain_streak(queue, monkeypatch, noise):
+    """FORM/ALREADY ничего не отправили — серию «клик был, ответа нет» не сбрасывают (P1.5)."""
+    for i in range(1, 6):
+        queue.enqueue_pending(str(i), f"u{i}", f"n{i}", f"c{i}")
+    monkeypatch.setattr(autoclick, "APPLY_UNCONFIRMED_STREAK_MAX", 2)
+    tried = _outcomes(monkeypatch, {"1": "unconfirmed", "2": noise,
+                                    "3": "unconfirmed", "4": "applied", "5": "applied"})
+    assert autoclick._drain_pending(page=None, daily_cap=200) == 0
+    assert tried == ["1", "2", "3"]
+    assert [x["id"] for x in queue.load_pending()] == ["4", "5"]
+
+
+def test_unconfirmed_clicks_consume_the_rolling_room(queue, monkeypatch):
+    """Остаток окна тратит ЛЮБОЙ клик, а не только подтверждённый отклик (P1.5/P2.27).
+
+    Окно полно на 43 из 45 -> комната 2. Две неподтверждённые попытки её выбирают, третьей
+    быть не должно: HH место уже потратил (либо это и есть упор в потолок)."""
+    for i in ("1", "2", "3"):
+        queue.enqueue_pending(i, f"u{i}", f"n{i}", f"c{i}")
+    monkeypatch.setattr(autoclick.store, "applied_log", lambda: _recent_applies(43))
+    tried = _outcomes(monkeypatch, {"1": "unconfirmed", "2": "unconfirmed", "3": "applied"})
+    assert autoclick._drain_pending(page=None, daily_cap=200) == 0
+    assert tried == ["1", "2"]
+    assert [x["id"] for x in queue.load_pending()] == ["3"]

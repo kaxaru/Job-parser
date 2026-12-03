@@ -91,3 +91,21 @@ def test_strip_html_is_not_duplicated_in_the_loader():
                 if isinstance(n, ast.ImportFrom) for a in n.names]
     assert "strip_html" not in defined
     assert ("etl.domain", "strip_html") in imported
+
+
+def test_loader_reads_the_offline_fx_cache_not_the_network_loader():
+    """P2.37: курсы — из `etl.rates.load_rates` (`FX_FILE`, БЕЗ сети), а не из
+    родительского `hrwork.infrastructure.net.rates::get_rates`: тот умеет фетчить API
+    и при пустом кеше молча подставляет hardcoded RUB 90, и на свежем клоне без сети
+    `sal_mid_rub` получал бы выдуманную шкалу. Аргумент не передаётся — путь берётся
+    из `Settings.from_env().fx_file` (`FX_FILE`)."""
+    imported = [(n.module, a.name) for n in ast.walk(_TREE)
+                if isinstance(n, ast.ImportFrom) for a in n.names]
+    assert ("etl.rates", "load_rates") in imported
+    assert all(module != "hrwork.infrastructure.net.rates" for module, _ in imported)
+    assert not any(isinstance(n, ast.Name) and n.id == "get_rates" for n in ast.walk(_TREE))
+    calls = [n for n in ast.walk(_TREE)
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+             and n.func.id == "load_rates"]
+    assert len(calls) == 1
+    assert calls[0].args == [] and calls[0].keywords == []

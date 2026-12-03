@@ -13,6 +13,7 @@ from etl.domain import (
     NO_CITY_LABEL,
     NO_EXPERIENCE_LABEL,
     PARENT_DETECT_SIG,
+    REMOTE_CITY,
     REMOTE_LIKE_CODES,
     REMOTE_MARKERS,
     SCHEDULE,
@@ -344,6 +345,17 @@ def test_remote_like_codes_match_parent_domain():
     sys.path.insert(0, str(HRWORK_ROOT))
     from hrwork.domain.schedule import REMOTE_LIKE_CODES as parent_codes
     assert parent_codes == REMOTE_LIKE_CODES
+
+
+@needs_parent
+def test_remote_city_sentinel_matches_parent_domain():
+    """Сентинел «привязки к месту нет» — зеркало родителя, а не своё мнение стенда.
+
+    Разойдись копии — «Remote» снова окажется городом в `mart.city_stats` (до 09.08.2026
+    он шёл третьей строкой топа и собирал вокруг себя 12 177 вакансий), а родитель
+    продолжит считать его отдельным значением.
+    """
+    assert _parent_literal("domain/models.py", "REMOTE_CITY") == REMOTE_CITY
 
 
 @needs_parent

@@ -8,6 +8,7 @@ from hrwork.domain.experience import Experience
 from hrwork.domain.role import Role
 from hrwork.domain.salary import Salary
 from hrwork.domain.schedule import Schedule
+from hrwork.domain.source import HH_SOURCE, SourceName
 
 # Подпись города, когда привязки к месту НЕТ: полностью удалённая вакансия либо портал
 # не назвал локацию. ОДНО значение на все источники — это ключ бакета в фасете городов
@@ -33,7 +34,10 @@ class Vacancy:
     created_at: str | None = None    # ISO: когда вакансия создана (реальный возраст)
     published_at: str | None = None  # ISO: когда последний раз поднята/переопубликована
     responses: int | None = None     # сколько уже откликнулось (конкуренция)
-    source: str = 'hh'               # портал-источник (hh / hirify / …) — для агрегатора
+    # Портал-источник (hh / hirify / …) — для агрегатора. VO-Literal, а не голый `str`:
+    # сравнения «это HH?» идут через `source.py::HH_SOURCE`, а опечатка в литерале имени
+    # ловится mypy там, где значение типизировано (P2.15).
+    source: SourceName = HH_SOURCE
     # Формы оформления, УПОМЯНУТЫЕ в тексте вакансии (ТК/самозанятость/ИП/ГПХ). Кортеж,
     # а не одно значение: «по ТК РФ или как самозанятый» — обычная формулировка, и
     # вакансия обязана попадать в оба фильтра. Пустой кортеж = в тексте не сказано;

@@ -379,18 +379,34 @@ def test_short_page_address_serves_the_page(path, page, tmp_path):
 
 # ─────────── страница поиска: опции портала из config.SOURCES (аудит dwh_demo F62) ───────────
 
-def test_search_page_options_cover_every_configured_source():
+@pytest.mark.parametrize("src", SOURCES)
+def test_search_page_options_cover_every_configured_source(src):
     """`<select id="source">` знает ВСЕ источники из `config.SOURCES`, а не четыре руками.
 
     До 23.09.2026 список был захардкожен (hh/hirify/talanto/getmatch): himalayas/web3/
     arbeitnow/jobicy фильтровались API, но не UI — вакансии в выдаче есть, отобрать
-    нельзя. Риск: пользователь ищет по четырём порталам, думая, что по всем."""
+    нельзя. Риск: пользователь ищет по четырём порталам, думая, что по всем.
+
+    Параметризация по источнику, а не цикл внутри теста: упавший портал назван в отчёте,
+    и видно, сломан один вход или все."""
     body = _bare_handler()._search_page().body.decode("utf-8")
     assert server._SOURCE_OPTIONS_MARK not in body        # маркер заменён, а не оставлен как есть
-    assert '<option value="">Все источники</option>' in body
-    for src in SOURCES:                                   # каждый портал отфильтровывается
-        assert f'<option value="{src}">' in body
-    assert '<option value="hh">hh.ru</option>' in body    # подпись — домен PORTAL_SITES
+    assert f'<option value="{src}">' in body              # каждый портал отфильтровывается
+
+
+def test_search_page_options_place_the_all_sources_default_first():
+    # «Все источники» — первая опция выбора источника, с пустым значением (дефолт формы).
+    # Отдельный тест: от него не зависит ни один конкретный портал, и в параметризации он
+    # повторялся бы 16 раз.
+    body = _bare_handler()._search_page().body.decode("utf-8")
+    assert (body.index('<option value="">Все источники</option>')
+            < body.index('<option value="hh">'))
+
+
+def test_search_page_options_label_the_portal_by_its_site_domain():
+    # Подпись берётся из config.PORTAL_SITES, а не из кода источника: hh -> hh.ru.
+    body = _bare_handler()._search_page().body.decode("utf-8")
+    assert '<option value="hh">hh.ru</option>' in body
 
 
 def test_search_page_keeps_the_source_options_marker():

@@ -15,6 +15,11 @@ RSS отдаёт последние 100 вакансий одним запрос
 
 Лента смешанная (медиабайеры, HR, продажи), `it_only` отсеивает не-IT. Авторизация не
 нужна. Автоотклик неприменим: заявка уходит на сайте Djinni.
+
+Пустой ответ — НЕ «портал опустел». Валидный RSS с нулём `<item>` и нераспознанное тело
+(HTML анти-бота, редирект) означают троттлинг/смену формата, поэтому `collect` бросает
+`ListIncomplete`: вернуть `[]` значило бы отчитаться здоровым нулём и потерять прошлые
+записи источника (P2.13, 03.12.2026).
 """
 import re
 from dataclasses import dataclass
@@ -28,7 +33,7 @@ from hrwork.domain.schedule import Schedule
 from hrwork.infrastructure.net.http import RETRY_STANDARD, RetryPolicy, fetch_bytes_retry
 from hrwork.infrastructure.storage import VacancyRecord
 
-from .base import Source, it_only, normalize_each, register_source
+from .base import ListIncomplete, Source, it_only, normalize_each, register_source
 from .hh import BROWSER_UA
 from .rss import item_sig, item_slug, item_url, parse_items
 from .text import SNIPPET_MAX, rfc822_to_iso, strip_html
@@ -83,6 +88,8 @@ def _normalize(it: dict[str, str]) -> VacancyRecord | None:
     category = str(it.get("category") or "")
     schedule = _schedule(desc)
     published = rfc822_to_iso(it.get("pubDate"))
+    desc_text = strip_html(desc)
+    detect_text = " ".join([name, category, desc_text])
     vac = build_vacancy(
         vid=f"{SOURCE}_{slug}",
         name=name,
@@ -91,7 +98,7 @@ def _normalize(it: dict[str, str]) -> VacancyRecord | None:
         salary=None,                             # вилки в RSS нет — см. шапку модуля
         experience=Experience.from_title(name),
         schedule=schedule,
-        detect_text=" ".join([name, category, strip_html(desc)]),
+        detect_text=detect_text,
         employer="",                             # работодателя в RSS нет — см. шапку модуля
         created_at=published,
         published_at=published,
@@ -102,7 +109,8 @@ def _normalize(it: dict[str, str]) -> VacancyRecord | None:
         vacancy=vac,
         url=item_url(it),
         description_html=desc,
-        requirement=strip_html(desc)[:SNIPPET_MAX],
+        requirement=desc_text[:SNIPPET_MAX],
+        detect_text=detect_text,
         sig=item_sig(it),
         enriched=bool(desc),
         enriched_at=None,
@@ -126,8 +134,13 @@ class DjinniSource(Source):
             policy=CFG.retry, max_time=CFG.max_time)
         items = parse_items(raw) if raw else None
         if items is None:
-            log.warning("{}: RSS не отдан/не разобран — источник пропущен", SOURCE)
-            return []
+            # parse_items: None — сбой доставки, а не пустая выдача. Молчаливый [] здесь
+            # отчитался бы здоровым нулём и потерял прошлые записи источника (P2.13).
+            raise ListIncomplete("RSS не отдан или не разобран (HTML/редирект/битый XML)")
+        if not items:
+            # Валидный XML с нулём <item> — троттлинг или смена формата, а не опустевший
+            # портал: лента всегда отдаёт последние ~100 вакансий. Пустой срез не сохраняем.
+            raise ListIncomplete("RSS валиден, но содержит 0 <item> — срез источника пуст")
         recs = normalize_each(items, _normalize, source=SOURCE)
         out = it_only(recs)
         log.info("{}: собрано {} (записей {}, не-IT отсеяно {})",

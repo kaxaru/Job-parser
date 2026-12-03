@@ -6,8 +6,10 @@
    не считается просевшим и не переносится — его записи уходят из кеша. Портал, который
    включён, а данных не дал (протух токен, упал адаптер), считается просевшим.
 2. Гейт сравнивает pre-dedup объём с pre-dedup объёмом. База — fresh-объёмы прошлого
-   прогона из `collect_run.json`, иначе `cache_meta.json::pre_dedup_by_source`, иначе
-   мягкий фолбэк на post-dedup кеш (блокировки он не даёт).
+   УДАЧНОГО прогона (`saved=true`) из `collect_run.json`, иначе
+   `cache_meta.json::pre_dedup_by_source`, иначе мягкий фолбэк на post-dedup кеш
+   (блокировки он не даёт). Отчёт `failed`/`skipped` базой не становится: его нули
+   обнулили бы защиту источника на следующий день.
 3. Мягкий гейт (29.11.2026): просевшему источнику возвращаются ЕГО прошлые записи из одного
    `repo.load()`, здоровые источники сохраняются свежими. Раньше просадка одного портала
    отменяла запись кеша целиком и замораживала данные всех остальных.
@@ -16,11 +18,10 @@
 
 Пороги спецификации (`COLLECT_MIN_RATIO` 0.5, `COLLECT_SANITY_MIN` 500) прибиты фикстурой
 на ВЕСЬ модуль: иначе `.env` разработчика менял бы ожидаемые значения. Фикстура ставит их
-и держателю юнит-тестов (`hh`), и самому оркестратору (`application/collect.py`).
+держателю порогов — оркестратору `application/collect.py`.
 """
 import asyncio
 import json
-from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -39,73 +40,92 @@ from hrwork.infrastructure.storage import VacancyRecord, atomic_write_json, file
 # cache_meta.json, и тест обязан упасть.
 META_KEY = "pre_dedup_by_source"
 
+#: Пороги СПЕЦИФИКАЦИИ как литералы: сравнивать вход с той же константой, с которой
+#: сравнивает реализация, значит не проверять порог вообще.
+MIN_RATIO = 0.5
+SANITY_MIN = 500
+
 
 @pytest.fixture(autouse=True)
 def spec_thresholds(monkeypatch):
-    """Пороги СПЕЦИФИКАЦИИ у ОБОИХ держателей: юнит-тесты зовут `hh._degraded_source`,
-    оркестрация — `application/collect.py::run_collect`. Числа записаны литералом:
-    сравнивать вход с той же константой, с которой сравнивает реализация, значит не
-    проверять порог вообще."""
-    monkeypatch.setattr(hh, "COLLECT_MIN_RATIO", 0.5)
-    monkeypatch.setattr(hh, "COLLECT_SANITY_MIN", 500)
-    monkeypatch.setattr(collect_mod, "COLLECT_MIN_RATIO", 0.5)
-    monkeypatch.setattr(collect_mod, "COLLECT_SANITY_MIN", 500)
+    """Пороги спецификации у держателя — `application/collect.py::run_collect`: юнит-тесты
+    зовут `is_source_collapsed` с литералами `MIN_RATIO`/`SANITY_MIN`."""
+    monkeypatch.setattr(collect_mod, "COLLECT_MIN_RATIO", MIN_RATIO)
+    monkeypatch.setattr(collect_mod, "COLLECT_SANITY_MIN", SANITY_MIN)
 
 
-# ─── _degraded_source: чистая функция гейта ───────────────────────────────────
+# ─── is_source_collapsed: порог гейта для ОДНОГО источника ────────────────────
 
-def test_degraded_detects_source_collapse():
-    prior = Counter({"hh": 30000, "hirify": 18000})
-    # hh рухнул вдвое (блок), hirify цел -> флагим hh
-    now = Counter({"hh": 12000, "hirify": 18000})
-    assert hh._degraded_source(now, prior, ["hh", "hirify"]) == "hh"
-
-
-def test_degraded_ok_when_stable_or_grows():
-    prior = Counter({"hh": 30000, "hirify": 18000})
-    now = Counter({"hh": 29500, "hirify": 19000})       # норм колебание/рост
-    assert hh._degraded_source(now, prior, ["hh", "hirify"]) is None
+def test_collapse_detected_when_source_fell_below_ratio():
+    # hh рухнул вдвое (блок) -> просадка портала
+    assert collect_mod.is_source_collapsed(
+        12000, 30000, min_ratio=MIN_RATIO, sanity_min=SANITY_MIN) is True
 
 
-def test_degraded_ignores_small_sources():
+@pytest.mark.parametrize("fresh, prior", [
+    (29500, 30000),      # норм колебание
+    (30000, 30000),      # ровно как было
+    (19000, 18000),      # рост
+])
+def test_no_collapse_on_stable_or_growing_source(fresh, prior):
+    assert collect_mod.is_source_collapsed(
+        fresh, prior, min_ratio=MIN_RATIO, sanity_min=SANITY_MIN) is False
+
+
+def test_small_source_below_significance_threshold_is_not_watched():
     # маленький источник ниже порога значимости (500) — не флагим (шум)
-    prior = Counter({"tiny": 499})
-    now = Counter({"tiny": 0})
-    assert hh._degraded_source(now, prior, ["tiny"]) is None
+    assert collect_mod.is_source_collapsed(
+        0, 499, min_ratio=MIN_RATIO, sanity_min=SANITY_MIN) is False
 
 
-def test_degraded_watches_a_source_at_the_significance_threshold():
+def test_source_exactly_at_significance_threshold_is_watched():
     # ровно на пороге значимости источник уже под наблюдением: 249 < 500 * 0.5
-    prior = Counter({"tiny": 500})
-    now = Counter({"tiny": 249})
-    assert hh._degraded_source(now, prior, ["tiny"]) == "tiny"
+    assert collect_mod.is_source_collapsed(
+        249, 500, min_ratio=MIN_RATIO, sanity_min=SANITY_MIN) is True
 
 
 @pytest.mark.parametrize("collected, degraded", [
-    (499, "hh"),      # ниже половины прошлого объёма -> просадка портала
-    (500, None),      # ровно половина — порог не перейдён (сравнение строгое)
-    (501, None),
+    (499, True),      # ниже половины прошлого объёма -> просадка портала
+    (500, False),     # ровно половина — порог не перейдён (сравнение строгое)
+    (501, False),
 ])
-def test_degraded_threshold_boundary(collected, degraded):
-    assert hh._degraded_source(Counter({"hh": collected}),
-                               Counter({"hh": 1000}), ["hh"]) == degraded
+def test_collapse_threshold_boundary(collected, degraded):
+    assert collect_mod.is_source_collapsed(
+        collected, 1000, min_ratio=MIN_RATIO, sanity_min=SANITY_MIN) is degraded
 
 
-def test_source_removed_from_sources_is_not_a_collapse():
-    # БАГ 08.08.2026: web3 убрали из SOURCES -> его ноль читался как блок портала,
-    # запись кеша блокировалась КАЖДЫЙ прогон (meta пишется только после repo.save),
-    # и сбор часами повторялся вхолостую до ручного --force.
-    prior = Counter({"hh": 30000, "web3": 957})
-    now = Counter({"hh": 30000})
-    assert hh._degraded_source(now, prior, ["hh"]) is None
+# ─── База гейта из отчёта прошлого прогона: только УДАЧНАЯ запись кеша ────────
+
+@pytest.mark.parametrize("report", [
+    # Упавший прогон: отчёт честный, но объёмов не несёт (кеш не тронут).
+    {"status": "failed", "saved": False,
+     "sources": {"hh": {"status": "failed", "fresh": 0, "carried": 0}}},
+    # Скелет отчёта без `saved` (старая версия схемы/ручная правка) — не база.
+    {"status": "ok", "sources": {"hh": {"status": "ok", "fresh": 0, "carried": 0}}},
+    # `saved=false` при любом статусе значит «кеш не записан» -> объёмы не база.
+    {"status": "ok", "saved": False,
+     "sources": {"hh": {"status": "ok", "fresh": 0, "carried": 0}}},
+    # Пропуск: сбор не запускался, источников в отчёте нет.
+    {"status": "skipped", "saved": False, "sources": {}},
+])
+def test_report_that_did_not_save_the_cache_is_not_a_gate_base(report):
+    # P1.2: нули такого отчёта, принятые за базу, делали prior=0 — просадка источника
+    # невидима, и кеш перезаписывался без его записей.
+    assert collect_mod._run_prior_counts(report) is None
 
 
-def test_enabled_source_with_empty_result_is_a_collapse():
-    # Обратная половина того же сценария: web3 в SOURCES ЕСТЬ, а токен протух и портал
-    # молча отдал [] — это ровно та поломка, ради которой гейт существует.
-    prior = Counter({"hh": 30000, "web3": 957})
-    now = Counter({"hh": 30000})
-    assert hh._degraded_source(now, prior, ["hh", "web3"]) == "web3"
+@pytest.mark.parametrize("report, expected", [
+    ({"status": "ok", "saved": True,
+      "sources": {"hh": {"status": "ok", "fresh": 600, "carried": 0}}}, {"hh": 600}),
+    ({"status": "degraded", "saved": True,
+      "sources": {"hh": {"status": "degraded", "fresh": 100, "carried": 900}}},
+     {"hh": 1000}),
+])
+def test_saved_run_report_is_the_gate_base(report, expected):
+    # Нормальный/деградировавший, но СОХРАНЁННЫЙ прогон — база: fresh + carried.
+    from_run = collect_mod._run_prior_counts(report)
+    assert from_run is not None
+    assert dict(from_run) == expected
 
 
 # ─── Оркестрация run_collect(): стаб-источники, стаб-репозиторий, файлы в tmp_path ──
@@ -132,6 +152,22 @@ class _FailingSource:
     async def collect(self) -> list[VacancyRecord]:
         self.calls += 1
         raise self._error
+
+
+class _PartialSource:
+    """Портал отдал записи, но сообщил о неполноте среза через `partial_error`/`enrich_error`.
+
+    Так ведут себя hirify (429 посреди пагинации) и hh (предохранитель enrich): адаптер
+    жив, данные есть, но срез неполный — это `degraded`, а не `ok` и не `failed`."""
+
+    def __init__(self, records: list[VacancyRecord], attr: str, error: str) -> None:
+        self._records = records
+        setattr(self, attr, error)
+        self.calls = 0
+
+    async def collect(self) -> list[VacancyRecord]:
+        self.calls += 1
+        return list(self._records)
 
 
 class _StubRepo:
@@ -193,6 +229,15 @@ def _batch(source: str, n: int, start: int = 0) -> list[VacancyRecord]:
     return [_rec(source, start + i) for i in range(n)]
 
 
+def _described(source: str, i: int, *, html: str, enriched: bool) -> VacancyRecord:
+    """Запись с непустым `description_html`: hirify/talanto кладут туда tldr-заглушку,
+    и только флаг `enriched` говорит, что описание полное."""
+    rec = _rec(source, i)
+    rec.description_html = html
+    rec.enriched = enriched
+    return rec
+
+
 def _meta(path: Path) -> dict[str, Any]:
     data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
     return data
@@ -218,13 +263,15 @@ def _setup(tmp_path, monkeypatch, *, sources: list[str],
     # гейта идут оттуда, оркестратор meta не трогает. Отчёт прогона — у своего владельца.
     monkeypatch.setattr(files, "META_FILE", meta_path)
     monkeypatch.setattr(run_status, "COLLECT_RUN_FILE", run_path)
-    # Патчи — в оркестраторе: `hh.collect` — тонкая обёртка над ним.
+    # Патчи — в оркестраторе: `hh.collect` — тонкая обёртка над ним. Репозиторий подменяется
+    # на ФАБРИКЕ (единственная точка создания), а не на конкретном классе: тест проверяет
+    # именно то, что потребители ходят через неё.
     monkeypatch.setattr(collect_mod, "SOURCES", list(sources))
-    monkeypatch.setattr(collect_mod, "JsonVacancyRepository", lambda *a, **k: repo)
+    monkeypatch.setattr(collect_mod, "vacancy_repository", lambda: repo)
     monkeypatch.setattr(collect_mod, "load_proxies", lambda *a, **k: _NoProxies())
     monkeypatch.setattr(collect_mod, "get_source", lambda name, proxies=(): stubs.get(name))
-    # `hh.enrich` живёт в hh.py и берёт репозиторий/прокси из СВОЕГО модуля.
-    monkeypatch.setattr(hh, "JsonVacancyRepository", lambda *a, **k: repo)
+    # `hh.enrich`/`hh.analyze` живут в hh.py и берут репозиторий/прокси из СВОЕГО модуля.
+    monkeypatch.setattr(hh, "vacancy_repository", lambda: repo)
     monkeypatch.setattr(hh, "load_proxies", lambda *a, **k: _NoProxies())
     monkeypatch.setattr(storage, "cache_valid", lambda force=False: cache_fresh and not force)
     return repo, meta_path, run_path
@@ -365,6 +412,50 @@ def test_all_sources_failing_does_not_overwrite_cache(tmp_path, monkeypatch):
     assert (run["status"], run["saved"], run["total"]) == ("failed", False, 900)
 
 
+def test_failed_run_does_not_become_the_next_gate_base(tmp_path, monkeypatch):
+    # P1.2: отчёт упавшего прогона (`fresh=0, carried=0, saved=false`) раньше считался базой
+    # следующего гейта, потому что исключался только `skipped`. Второй прогон видел prior=0,
+    # просадку web3 не ловил и сохранял кеш БЕЗ его 957 записей. Теперь база — meta прошлого
+    # УДАЧНОГО среза, старые записи источника обязаны выжить.
+    repo, meta_path, run_path = _setup(
+        tmp_path, monkeypatch,
+        sources=["hh", "web3"],
+        cache=_batch("hh", 900) + _batch("web3", 957),
+        today={},
+        failing={"hh": RuntimeError("connection reset"),
+                 "web3": RuntimeError("token expired")},
+        meta={"count": 1857, META_KEY: {"hh": 1000, "web3": 957}})
+
+    failed = asyncio.run(collect_mod.run_collect(force=False))
+
+    assert failed.status == "failed"
+    assert failed.saved is False
+    assert repo.saved is None
+    run = _report_json(run_path)
+    assert (run["status"], run["saved"]) == ("failed", False)
+    assert (run["sources"]["hh"]["fresh"], run["sources"]["hh"]["carried"]) == (0, 0)
+    assert (run["sources"]["web3"]["fresh"], run["sources"]["web3"]["carried"]) == (0, 0)
+    assert _meta(meta_path)[META_KEY] == {"hh": 1000, "web3": 957}   # кеш не тронут
+
+    # Второй, частично деградировавший прогон: hh здоров, web3 снова упал (0 из 957).
+    monkeypatch.setattr(
+        collect_mod, "get_source",
+        lambda name, proxies=(): _StubSource(_batch("hh", 1000, start=10_000))
+        if name == "hh" else _FailingSource(RuntimeError("token expired")))
+    second = asyncio.run(collect_mod.run_collect(force=False))
+
+    assert second.status == "degraded"
+    assert second.degraded == ("web3",)
+    assert second.sources["web3"].prior == 957       # база из meta, а не 0 из failed-отчёта
+    assert (second.sources["hh"].prior, second.sources["hh"].carried) == (1000, 0)
+    assert (second.sources["web3"].fresh, second.sources["web3"].carried) == (0, 957)
+    saved = repo.saved or []
+    assert len(saved) == 1957                        # 1000 свежих hh + 957 прошлых web3
+    assert sum(1 for r in saved if r.vacancy.source == "web3") == 957
+    assert {r.vacancy.id for r in saved} >= {"web3-0", "web3-956"}
+    assert _meta(meta_path)[META_KEY] == {"hh": 1000, "web3": 957}
+
+
 def test_incomplete_list_is_a_failed_outcome_not_silence(tmp_path, monkeypatch):
     # Неполный список портала раньше превращался в [] и терялся в логе. Теперь это `failed`
     # у источника: видно в отчёте, а его прошлые записи переносятся мягким гейтом.
@@ -387,6 +478,52 @@ def test_incomplete_list_is_a_failed_outcome_not_silence(tmp_path, monkeypatch):
     assert len(report.records) == 1957
     assert len(repo.saved or []) == 1957
     assert _report_json(run_path)["status"] == "degraded"
+
+
+@pytest.mark.parametrize("attr, error", [
+    ("partial_error", "429 rate limited; повтор через ~30с"),
+    ("enrich_error", "предохранитель enrich: лимит 60с"),
+])
+def test_source_with_records_and_partial_error_is_degraded(tmp_path, monkeypatch, attr, error):
+    # P2.24: адаптер отдал записи и одновременно сообщил о неполноте среза. Это `degraded`:
+    # не `ok` (иначе сигнал теряется), не `failed` (данные источника сохраняются).
+    repo, _meta_path, run_path = _setup(
+        tmp_path, monkeypatch,
+        sources=["hh"], cache=[], today={}, meta={})
+    monkeypatch.setattr(collect_mod, "get_source",
+                        lambda name, proxies=(): _PartialSource(_batch("hh", 600), attr, error))
+
+    report = asyncio.run(collect_mod.run_collect(force=False))
+
+    assert report.status == "degraded"
+    assert report.saved is True
+    assert report.sources["hh"].status == "degraded"
+    assert report.sources["hh"].error == error
+    assert len(report.records) == 600
+    assert len(repo.saved or []) == 600
+    run = _report_json(run_path)
+    assert (run["status"], run["sources"]["hh"]["status"], run["sources"]["hh"]["error"]) == (
+        "degraded", "degraded", error)
+
+
+def test_enriched_counts_only_full_descriptions_not_tldr_placeholders(tmp_path, monkeypatch):
+    # P2.10: hirify/talanto кладут tldr/meta-заголовок в `description_html`, и отчёт
+    # показывал полное покрытие (34 173/34 173). Полное описание — только флаг `enriched`.
+    records = [
+        _described("talanto", 0, html="<p>TL;DR: Python Developer</p>", enriched=False),
+        _described("talanto", 1, html="<p>TL;DR: Python Developer</p>", enriched=False),
+        _described("talanto", 2, html="<p>Полное описание вакансии</p>", enriched=True),
+        _rec("talanto", 3),
+    ]
+    _repo, _meta_path, run_path = _setup(
+        tmp_path, monkeypatch, sources=["talanto"], cache=[],
+        today={"talanto": records}, meta={})
+
+    report = asyncio.run(collect_mod.run_collect(force=False))
+
+    talanto = report.sources["talanto"]
+    assert (talanto.total, talanto.enriched) == (4, 1)
+    assert _report_json(run_path)["sources"]["talanto"]["enriched"] == 1
 
 
 def test_fresh_cache_short_circuits_collect_without_force(tmp_path, monkeypatch):
@@ -517,3 +654,78 @@ def test_enrich_keeps_pre_dedup_base(tmp_path, monkeypatch):
     assert after[META_KEY] == {"talanto": 1000}
     assert after["count"] == 800
     assert len(repo.saved) == 800
+
+
+# ─── База гейта как функция: _prior_by_source ─────────────────────────────────
+
+def test_prior_base_falls_back_to_meta_when_report_has_no_base(tmp_path, monkeypatch):
+    # P1.2: отчёт упавшего прогона базой не становится -> база берётся из
+    # `cache_meta.json::pre_dedup_by_source`, а не из нулей отчёта.
+    meta_path = tmp_path / "cache_meta.json"
+    run_path = tmp_path / "collect_run.json"
+    atomic_write_json(meta_path, {"count": 800, META_KEY: {"talanto": 1000}})
+    atomic_write_json(run_path, {"status": "failed", "saved": False, "sources": {}})
+    monkeypatch.setattr(files, "META_FILE", meta_path)
+    monkeypatch.setattr(run_status, "COLLECT_RUN_FILE", run_path)
+
+    assert dict(collect_mod._prior_by_source([])) == {"talanto": 1000}
+
+
+def test_prior_base_falls_back_to_cache_records_when_meta_has_no_base(tmp_path, monkeypatch):
+    # Первый прогон после апдейта: отчёта и ключа meta нет -> мягкий фолбэк на
+    # post-dedup объёмы уже прочитанного кеша (порог мягче, ложной блокировки нет).
+    meta_path = tmp_path / "cache_meta.json"
+    run_path = tmp_path / "collect_run.json"
+    atomic_write_json(meta_path, {"count": 3})
+    atomic_write_json(run_path, {})
+    monkeypatch.setattr(files, "META_FILE", meta_path)
+    monkeypatch.setattr(run_status, "COLLECT_RUN_FILE", run_path)
+
+    assert dict(collect_mod._prior_by_source(_batch("hh", 3))) == {"hh": 3}
+
+
+# ─── Репозиторий — только через фабрику (P2.17) ───────────────────────────────
+
+def test_run_collect_reads_the_repository_injected_through_the_factory(tmp_path, monkeypatch):
+    # Коллектор создавал `JsonVacancyRepository()` сам: после смены бэкенда (фабрика -> Pg)
+    # сбор продолжал бы писать JSON, а читатели ушли бы в другую базу. Здесь репозиторий
+    # существует ТОЛЬКО как заглушка фабрики — настоящего файла в тесте нет вовсе.
+    _repo, _meta_path, _run_path = _setup(
+        tmp_path, monkeypatch,
+        sources=["hh"],
+        cache=_batch("hh", 900),
+        today={"hh": _batch("hh", 100, start=10_000)},
+        meta={"count": 900, META_KEY: {"hh": 900}},
+        cache_fresh=True)
+
+    report = asyncio.run(collect_mod.run_collect(force=False))
+
+    assert report.status == "skipped"
+    assert len(report.records) == 900
+    assert (report.records[0].vacancy.id, report.records[-1].vacancy.id) == ("hh-0", "hh-899")
+
+
+def test_run_collect_saves_into_the_repository_injected_through_the_factory(
+        tmp_path, monkeypatch):
+    repo, meta_path, _run_path = _setup(
+        tmp_path, monkeypatch,
+        sources=["hh"], cache=[], today={"hh": _batch("hh", 600)}, meta={})
+
+    report = asyncio.run(collect_mod.run_collect(force=False))
+
+    assert report.status == "ok"
+    assert [r.vacancy.id for r in (repo.saved or [])] == [f"hh-{i}" for i in range(600)]
+    assert _meta(meta_path)[META_KEY] == {"hh": 600}
+
+
+def test_analyze_reads_the_repository_injected_through_the_factory(tmp_path, monkeypatch):
+    # `hh.py::analyze` тоже конструировал JSON-репозиторий в обход фабрики.
+    _repo, _meta_path, _run_path = _setup(
+        tmp_path, monkeypatch,
+        sources=["hh"], cache=_batch("hh", 2), today={}, meta={"count": 2})
+    seen: list[list[str]] = []
+    monkeypatch.setattr(hh, "run_reports", lambda vacs: seen.append([v.id for v in vacs]))
+
+    hh.analyze()
+
+    assert seen == [["hh-0", "hh-1"]]

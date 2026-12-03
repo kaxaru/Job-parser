@@ -138,6 +138,7 @@ def _normalize(it: dict[str, Any], *, org: str) -> VacancyRecord:
     desc = str(it.get("descriptionPlain") or "")
     team = " ".join(str(it.get(k) or "") for k in ("department", "team"))
     pub = str(it.get("publishedAt") or "") or None
+    detect_text = f"{name} {team} {desc}"
     vac = build_vacancy(
         vid=f"ashby_{it.get('id')}",             # id портала — UUID, уникален глобально
         name=name,
@@ -146,7 +147,7 @@ def _normalize(it: dict[str, Any], *, org: str) -> VacancyRecord:
         salary=_salary(it),
         experience=_experience(it),
         schedule=_schedule(it),
-        detect_text=f"{name} {team} {desc}",
+        detect_text=detect_text,
         employer=pretty_company(org),            # своего имени компании в схеме нет
         created_at=pub,
         published_at=pub,
@@ -155,6 +156,7 @@ def _normalize(it: dict[str, Any], *, org: str) -> VacancyRecord:
     )
     return VacancyRecord(vacancy=vac, url=str(it.get("jobUrl") or ""),
                          description_html=desc_html or desc, requirement=desc[:SNIPPET_MAX],
+                         detect_text=detect_text,
                          sig=_sig(it), enriched=bool(desc or desc_html), enriched_at=None)
 
 

@@ -18,7 +18,12 @@ from typing import Any, Protocol, runtime_checkable
 from hrwork.config import RAW_FILE
 from hrwork.domain.employment import EMPLOYMENT_SIG, Employment
 from hrwork.domain.models import Vacancy
-from hrwork.domain.parsing import DETECT_SIG, parse_vacancy
+from hrwork.domain.parsing import (
+    DETECT_SIG,
+    detect_text_from_parts,
+    detect_text_of,
+    parse_vacancy,
+)
 
 from .files import save_meta
 from .jsonio import atomic_write_json, read_json_or
@@ -33,6 +38,10 @@ class VacancyRecord:
     url: str = ""                    # ссылка на карточку (alternate_url)
     description_html: str = ""       # полное описание (HTML) — для модалки ленты
     requirement: str = ""            # текст сниппета/карточки (детект стека + фолбэк описания)
+    # Полный текст, по которому адаптер посчитал техи/роль/формы. Persisted как `_dt`.
+    # `requirement` — часто усечённая подпись, поэтому без точного текста повторная
+    # детекция при смене `_dv`/`_ev` молча меняла бы стек/роль на части кеша (P2.8).
+    detect_text: str = ""
     sig: str = ""                    # маркер изменения вакансии (инкрементальный enrich)
     enriched: bool = False           # получено ли полное описание (не tldr-заглушка)
     enriched_at: str | None = None   # когда реально дозагружено (для max-age кеша)
@@ -90,6 +99,10 @@ class JsonVacancyRepository:
             url=d.get("alternate_url", "") or "",
             description_html=d.get("description_html", "") or "",
             requirement=(d.get("snippet") or {}).get("requirement", "") or "",
+            # Точный текст детекции — из `_dt` (или старый фолбэк по сниппету). Храним его
+            # на record, чтобы save/load не терял текст даже у legacy-записи с непустым
+            # `responsibility` (его `_to_dict` не пишет).
+            detect_text=detect_text_of(d),
             sig=d.get("_sig", "") or "",
             enriched=bool(d.get("_enriched")),
             enriched_at=d.get("_enriched_at"),
@@ -101,7 +114,7 @@ class JsonVacancyRepository:
     def _to_dict(r: VacancyRecord) -> dict[str, Any]:
         v = r.vacancy
         s = v.salary
-        return {
+        raw: dict[str, Any] = {
             "id": v.id,
             "name": v.name,
             "area": {"id": v.city_id, "name": v.city},
@@ -134,6 +147,13 @@ class JsonVacancyRepository:
             "_emp": [e.code for e in v.employment],
             "_ev": EMPLOYMENT_SIG,
         }
+        # Точный текст детекции пишем, только когда фолбэк `name + requirement` его НЕ
+        # воспроизводит (у hh после enrich они совпадают — дублировать полный текст в JSON
+        # незачем). `responsibility` сериализуется пустым, поэтому в сравнении его нет:
+        # legacy-запись с непустым responsibility сохранит свой текст через `_dt`.
+        if r.detect_text and r.detect_text != detect_text_from_parts(v.name, r.requirement):
+            raw["_dt"] = r.detect_text
+        return raw
 
 
 def vacancy_repository() -> VacancyRepository:

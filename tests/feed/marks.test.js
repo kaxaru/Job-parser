@@ -98,6 +98,20 @@ describe('loadDescriptions — ленивая загрузка описаний'
     return scripts;
   }
 
+  it('добавляет версию сборки к запросу feed-desc.js', async () => {
+    /* Версия приходит из шаблона (window.FEED_VERSION) — та же, что у feed.css/feed-data.js/
+       feed.js. Без неё после пересборки браузер отдавал старый lazy-файл, и модалка
+       показывала «Описание не собрано». Свежий экземпляр модуля: _descPromise кеширует
+       успех и пережил бы соседние тесты. */
+    const scripts = stubDom(() => 'ok');
+    globalThis.window.FEED_VERSION = 1764800000;
+    const fresh = await import('../../src/feed/marks.js?desc-version');
+    await fresh.loadDescriptions();
+    assert.equal(scripts[0].src, 'feed-desc.js?v=1764800000');
+    delete globalThis.window;
+    delete globalThis.document;
+  });
+
   it('после сбоя следующая попытка грузит заново и отдаёт описания', async () => {
     let mode = 'fail';
     stubDom(() => mode);

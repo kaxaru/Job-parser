@@ -5,6 +5,7 @@ import pytest
 
 from hrwork.domain.role import Role
 from hrwork.infrastructure import sources, storage
+from hrwork.infrastructure.net import http as H
 from hrwork.infrastructure.net.http import RateLimited
 from hrwork.infrastructure.sources import base, hirify
 from hrwork.infrastructure.sources.base import ListIncomplete, check_list_complete
@@ -13,6 +14,7 @@ from hrwork.infrastructure.sources.hirify import (
     HirifyCfg,
     HirifySource,
     _clean_company,
+    _list_geometry,
     _meta_header,
     _normalize,
 )
@@ -273,42 +275,42 @@ def test_list_without_failed_pages_passes_silently(monkeypatch):
     # Недобор без сбойных страниц — норма: выдача сдвигается между запросами
     fake = _Log()
     monkeypatch.setattr(base, "log", fake)
-    _check_list_complete(17990, total=18000, per_page=100, failed=[])
+    _check_list_complete(17985, total=18000, per_page=15, failed=[])
     assert fake.warnings == []
 
 
 @pytest.mark.parametrize("failed_pages", [1, 2, 3])
 def test_page_loss_below_two_percent_is_reported_but_the_run_survives(monkeypatch, failed_pages):
-    # Порог 2 %: одна страница — 100 записей из 18 000 (0.55 %). Ронять весь прогон из-за
+    # Порог 2 %: одна страница — ~15 записей из 18 000 (0.08 %). Ронять весь прогон из-за
     # одного транзиентного сбоя нельзя — записи вернутся следующим сбором.
     fake = _Log()
     monkeypatch.setattr(base, "log", fake)
     pages = list(range(1, failed_pages + 1))
-    _check_list_complete(18000 - failed_pages * 100, total=18000, per_page=100, failed=pages)
+    _check_list_complete(18000 - failed_pages * 15, total=18000, per_page=15, failed=pages)
     assert len(fake.warnings) == 1
 
 
 def test_page_loss_warning_names_the_lost_pages(monkeypatch):
     fake = _Log()
     monkeypatch.setattr(base, "log", fake)
-    _check_list_complete(17900, total=18000, per_page=100, failed=[41])
+    _check_list_complete(17985, total=18000, per_page=15, failed=[41])
     assert fake.warnings == [
-        "hirify: страниц не отдалось 1 (~100 записей, 0.6% от 18000) — срез неполный, "
+        "hirify: страниц не отдалось 1 (~15 записей, 0.1% от 18000) — срез неполный, "
         "страницы: 41"]
 
 
-@pytest.mark.parametrize("failed_pages", [4, 10, 40])
+@pytest.mark.parametrize("failed_pages", [25, 40, 100])
 def test_page_loss_above_two_percent_discards_the_run(failed_pages):
-    # 4 страницы = 400 записей = 2.2 % — усечённый срез дороже пропуска прогона: он затирает
+    # 25 страниц = 375 записей = 2.1 % — усечённый срез дороже пропуска прогона: он затирает
     # кеш, а восстановление описаний не уложится в дневной HIRIFY_ENRICH_MAX=600.
     with pytest.raises(ListIncomplete):
-        _check_list_complete(18000 - failed_pages * 100, total=18000, per_page=100,
+        _check_list_complete(18000 - failed_pages * 15, total=18000, per_page=15,
                              failed=list(range(1, failed_pages + 1)))
 
 
-def test_page_request_uses_100_per_page(monkeypatch):
-    """Анонимный лимит 300 запросов / 14 ч: 20 записей на страницу дают ~2000 запросов,
-    100 — ~345. Проверяем, что per_page реально уезжает в URL."""
+def test_page_request_asks_the_portal_for_100(monkeypatch):
+    """per_page=100 реально уезжает в URL. Это ЗАПРОШЕННЫЙ размер: портал его игнорирует
+    и отдаёт ~15 записей на страницу — фактический размер выводит `_list_geometry`."""
     src = HirifySource()
     urls: list[str] = []
 
@@ -319,6 +321,118 @@ def test_page_request_uses_100_per_page(monkeypatch):
     monkeypatch.setattr(src, "_curl_json", fake_json)
     asyncio.run(src._get_page(2))
     assert urls == [f"{CFG.api_url}?{hirify.HIRIFY_PARAMS}&page=2&per_page=100"]
+
+
+# ── Геометрия обхода: измерение важнее объявленного per_page ───────────────────
+
+#: 15 записей — фактическая длина первой страницы в живом логе 03.12.2026: портал объявил
+#: per_page=100, а вернул ~15 при total=35580 и last_page=2000.
+LIVE_PAGE = [{"id": i} for i in range(15)]
+
+
+@pytest.mark.parametrize("first, expected", [
+    # ЖИВОЙ ЛОГ: 35580 / 15 = 2372 страницы. last_page=2000 покрывает лишь 30 000 записей,
+    # поэтому верить ему нельзя — хвост ~5 580 вакансий потерялся бы молча.
+    ({"data": LIVE_PAGE, "per_page": 100, "total": 35580, "last_page": 2000},
+     (15, 35580, 2372)),
+    # Порталу можно верить, когда объявленное сходится с арифметикой: 35580 / 100 = 356.
+    ({"data": [{}] * 100, "per_page": 100, "total": 35580, "last_page": 356},
+     (100, 35580, 356)),
+    # Одна страница покрывает весь список: 100 из 100.
+    ({"data": [{}] * 100, "per_page": 100, "total": 100, "last_page": 1},
+     (100, 100, 1)),
+    # total нет — опираемся на объявленный last_page, размер страницы не важен.
+    ({"data": [{}] * 15, "per_page": 100, "last_page": 5}, (15, 15, 5)),
+    # Пустой ответ: одна страница, идти дальше некуда.
+    ({"data": []}, (1, 0, 1)),
+])
+def test_list_geometry_uses_the_measurement_not_the_declared_per_page(first, expected):
+    assert _list_geometry(first) == expected
+
+
+def test_declared_last_page_below_the_derived_count_is_reported(monkeypatch):
+    # last_page=2000 при 15 записях на страницу покрывает 2000*15 = 30 000 из 35580:
+    # молча остановиться здесь — потерять ~5 580 вакансий.
+    fake = _Log()
+    monkeypatch.setattr(hirify, "log", fake)
+    _list_geometry({"data": LIVE_PAGE, "per_page": 100, "total": 35580, "last_page": 2000})
+    assert fake.warnings == [
+        "hirify: last_page=2000 занижен — total=35580 при 15 записях на страницу даёт "
+        "2372 страниц; обхожу 2372, иначе хвост потеряется"]
+
+
+def test_collect_warns_when_the_crawl_hits_the_page_limit(monkeypatch):
+    # Усечение обхода не молчит — то же правило, что в himalayas::collect/arbeitnow::collect.
+    fake = _Log()
+    monkeypatch.setattr(hirify, "log", fake)
+    monkeypatch.setattr(hirify, "CFG", HirifyCfg(max_pages=3, enrich_max=0))
+    monkeypatch.setattr(storage, "load_desc_cache", dict)
+    cards = [{"id": i, "slug": f"s{i}", "title": f"T{i}", "grades": [], "work_format": []}
+             for i in range(1, 16)]
+    requested: list[int] = []
+
+    async def fake_page(page):
+        requested.append(page)
+        return {"data": cards, "per_page": 15, "total": 75, "last_page": 5}
+
+    src = HirifySource()
+    monkeypatch.setattr(src, "_get_page", fake_page)
+
+    out = asyncio.run(src.collect())
+    assert requested == [1, 2, 3]                    # 75/15=5 страниц, лимит 3 -> хвост не собран
+    assert len(out) == 45                            # 3 страницы по 15
+    assert fake.warnings == [
+        "hirify: обход УПЁРСЯ В ЛИМИТ 3 страниц (total=75, 15 записей на страницу -> "
+        "5 страниц) — часть вакансий не собрана. Поднять: HIRIFY_MAX_PAGES"]
+
+
+class _FakeCurl429:
+    """Подмена `asyncio.create_subprocess_exec`: curl напечатал `429` в stderr и тело 429.
+
+    Заглушается САМ ТРАНСПОРТ, а не `fetch_json_retry`/`_curl_json`: иначе тест проверял бы
+    заглушку над флагом, а не контракт `raise_on_rate_limit` (аудит P2.28)."""
+
+    def __init__(self, stdout: bytes = b'{"retry_after": 50400}',
+                 status: bytes = b"429", returncode: int = 0) -> None:
+        self._stdout, self._status = stdout, status
+        self.returncode = returncode
+        self.calls = 0
+        self.args: list[str] = []
+
+    def __call__(self, *args, **kwargs):
+        self.calls += 1
+        self.args = list(args)
+        return self._spawn()
+
+    async def _spawn(self) -> "_FakeCurl429":
+        return self
+
+    async def communicate(self, data=None) -> tuple[bytes, bytes]:
+        return self._stdout, self._status
+
+
+def test_transport_429_raises_rate_limited_after_one_attempt(monkeypatch):
+    """29.11.2026: анонимный API отдаёт 300 запросов / 14 ч, затем 429. Контракт адаптера —
+    `raise_on_rate_limit=True`: транспорт ОБЯЗАН поднять `RateLimited` с первого ответа, иначе
+    429 станет `None` и `_retry` сделает ещё три попытки на каждой из ~1900 страниц.
+
+    Заглушён только транспорт (`asyncio.create_subprocess_exec`): путь
+    `_curl_json -> fetch_json_retry -> fetch_bytes -> _curl_fetch` исполняется настоящий.
+    Убери флаг из `_curl_json` — тест упадёт на числе попыток (4 вместо 1) и на
+    `partial_error`."""
+    curl = _FakeCurl429()
+    monkeypatch.setattr(H, "_BACKEND", "curl")     # боевой дефолт, не зависим от .env прогона
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", curl)
+    src = HirifySource()
+    url = f"{CFG.api_url}?{hirify.HIRIFY_PARAMS}&page=1"
+
+    assert asyncio.run(src._curl_json(url)) is None
+    assert curl.calls == 1                                   # 429 не ретраится
+    assert src.partial_error == "429 rate limited; повтор через ~14.0 ч"
+
+    # После первого 429 источник в сеть больше не ходит: обход остановлен, а не продолжен.
+    assert asyncio.run(src._curl_json(url)) is None
+    assert curl.calls == 1
 
 
 def test_rate_limit_stops_after_first_page_with_partial_error(monkeypatch):
@@ -341,21 +455,28 @@ def test_rate_limit_stops_after_first_page_with_partial_error(monkeypatch):
 
 def test_rate_limit_mid_list_keeps_already_collected_pages(monkeypatch):
     """429 на странице 2 не должен выбрасывать страницу 1: частичный срез сохраняется,
-    а ошибка уходит в `partial_error`; полноту списка в этом случае не проверяем."""
+    а ошибка уходит в `partial_error`; полноту списка в этом случае не проверяем, но
+    WARNING называет и страницы, и вакансии — молчаливого усечения нет."""
+    fake = _Log()
+    monkeypatch.setattr(hirify, "log", fake)
+    second = {**ITEM, "id": 712796, "slug": "712796-second"}
     src = HirifySource()
 
     async def fake_page(page):
         if page == 1:
-            return {"data": [ITEM], "last_page": 5, "total": 500, "per_page": 100}
+            return {"data": [ITEM, second], "last_page": 2, "total": 4, "per_page": 2}
         src._rate_limited = True
         src.partial_error = "429 rate limited; повтор через ~14.3 ч"
         return None
 
     monkeypatch.setattr(src, "_get_page", fake_page)
+    monkeypatch.setattr(storage, "load_desc_cache", dict)
     out = asyncio.run(src.collect())
-    assert len(out) == 1
-    assert out[0].vacancy.id == "hirify_712795"
+    assert [r.vacancy.id for r in out] == ["hirify_712795", "hirify_712796"]
     assert "429" in (src.partial_error or "")
+    assert fake.warnings == [
+        "hirify: 429 на 1 из 2 страниц — срез частичный: 2 из 4 вакансий; "
+        "порог полноты не проверяем"]
 
 
 def test_collect_refuses_a_truncated_list_instead_of_returning_it(monkeypatch):

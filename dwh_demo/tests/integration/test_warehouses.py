@@ -102,11 +102,12 @@ EXPECTED_FACT = [
      12000000, 16000000),
     # `shift` — незнакомый непустой код графика: проходит как есть, без подписи.
     # Рубли выведены из спецификации, а не из вывода: вилка 4500–6000 BYR, код валюты
-    # канонизируется BYR -> BYN (`etl/rates.py::resolve_currency`), курсы в юнит-прогоне
-    # синтетические (`conftest.FX_FOR_TESTS`: BYN 3.0, RUB 100.0 за USD), значит
-    # 4500 / 3.0 * 100 = 150 000 и 6000 / 3.0 * 100 = 200 000.
+    # канонизируется BYR -> BYN (`etl/rates.py::resolve_currency`), курс BYN берётся из
+    # `fixtures/fx_rates.json` — единственного файла, который читает интеграционный прогон
+    # (autouse-подмена `conftest._fx_rates_are_synthetic` на integration не действует):
+    # 2.5 за USD при RUB 100.0, значит 4500 / 2.5 * 100 = 180 000 и 6000 / 2.5 * 100 = 240 000.
     ("hirify_733072", "hirify", "Минск", "Delta", "Без опыта", "shift", False, False,
-     150000, 200000),
+     180000, 240000),
     ("talanto_e9f687b5-2c41-4a0e-9d3f-77b1a5c0d842", "talanto", CITY_AGGREGATOR,
      "Talanto Client", "1–3 года", "Офис", False, False, None, None),
 ]
@@ -187,9 +188,11 @@ def cfg(monkeypatch):
     в фикстуре есть вилки в EUR/USD/BYN, и на живых курсах «числа сошлись» означало бы
     в понедельник не то же, что в пятницу, а в CI кеша нет вовсе. Значения в
     `fixtures/fx_rates.json` синтетические и круглые (USD 1.0, RUB 100.0, EUR 0.5,
-    BYN 2.5) — как в `tests/test_domain.py::FX`, чтобы рублёвые суммы можно было писать
-    литералом. `reset_cache` — потому что `rates.load_rates` читает файл один раз
-    на процесс."""
+    BYN 2.5), поэтому рублёвые суммы пишутся литералом. Autouse-фикстура
+    `conftest._fx_rates_are_synthetic` интеграционные тесты не трогает: файл читается
+    по-настоящему — иначе `FX_FILE` и `Pipeline(fx_file=...)` оставались бы мёртвым
+    кодом, а ожидания сверялись бы с юнит-синтетикой. `reset_cache` — потому что
+    `rates.load_rates` читает файл один раз на процесс."""
     monkeypatch.setenv("FX_FILE", str(FX_FIXTURE))
     rates.reset_cache()
     yield replace(Settings.from_env(), data_file=FIXTURE, fx_file=FX_FIXTURE)

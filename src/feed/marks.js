@@ -91,7 +91,12 @@ export function loadDescriptions() {
   if (_descPromise) return _descPromise;
   const p = new Promise((resolve, reject) => {
     const s = document.createElement('script');
-    s.src = 'feed-desc.js';
+    /* ?v= — та же версия сборки, что у feed.css/feed-data.js/feed.js (window.FEED_VERSION
+       из шаблона): после пересборки браузер иначе отдаёт старый lazy-файл, и модалка
+       показывает «Описание не собрано». Версия есть только в собранной ленте; офлайн-тесты
+       без неё грузят файл как есть. */
+    s.src = (typeof window !== 'undefined' && window.FEED_VERSION)
+      ? `feed-desc.js?v=${window.FEED_VERSION}` : 'feed-desc.js';
     s.onload = () => resolve(window.__DESC || {});
     s.onerror = () => reject(new Error('feed-desc.js не загружен'));
     document.head.appendChild(s);

@@ -1,7 +1,7 @@
 """Страны найма: VO, мягкий разбор и перенос в Vacancy/raw."""
 import pytest
 
-from hrwork.domain.country import Country
+from hrwork.domain.country import Country, is_no_place
 from hrwork.domain.parsing import build_vacancy, parse_vacancy
 from hrwork.domain.schedule import Schedule
 
@@ -12,11 +12,39 @@ from hrwork.domain.schedule import Schedule
     ("Anywhere", None),
     ("anywhere in the world", None),
     ("Worldwide", None),
+    ("Global", None),
+    ("удалённо", None),
+    ("Везде", None),
     ("", None),
     (None, None),
 ])
 def test_country_from_label_is_soft(raw, expected):
     assert Country.from_label(raw) == (Country(expected) if expected else None)
+
+
+#: единый словарь «места нет» (`country.is_no_place`), записанный так, как его отдают порталы:
+#: регистр и «ё» не фиксированы, «Весь мир.» встречается с точкой
+NO_PLACE_LABELS = [
+    "", "Anywhere", "anywhere", "anywhere in the world", "Worldwide", "worldwide",
+    "World", "Global",
+    "Remote", "Remote work", "Весь мир", "Весь мир.", "Везде",
+    "Удалённо", "Удаленно", "Удаленка", "Удаленная работа",
+]
+
+
+@pytest.mark.parametrize("raw", NO_PLACE_LABELS)
+def test_no_place_label_is_recognised_whatever_the_portal_spelling(raw):
+    assert is_no_place(raw) is True
+
+
+@pytest.mark.parametrize("raw", [
+    "Германия", "USA", "Европа", "EMEA", "Canada, USA",
+    "Remote - United States",              # география НАЗВАНА — ограничение не теряем
+    "Удалённо по РФ",
+    "Москва (м. Киевская)",
+])
+def test_named_geography_is_a_place(raw):
+    assert is_no_place(raw) is False
 
 
 def test_country_many_deduplicates_and_rejects_no_place():

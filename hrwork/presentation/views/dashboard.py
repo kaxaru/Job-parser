@@ -173,12 +173,15 @@ def build_dashboard() -> None:
 
     # Рендерим фигуры по каждому источнику; вариант появляется только если его CSV существует.
     variants: dict[str, dict[str, str]] = {}
-    for src in sources:
-        base = src_dirs[src]                               # каталог CSV этого среза — передаём явно
+    # Имя переменной отличается от первого цикла (`for src in present`): там элемент —
+    # `SourceName` из данных, здесь — смесь 'all' и имён порталов. Общий `src` заставлял
+    # mypy считать второй список list[SourceName] и падать на 'all'.
+    for src_label in sources:
+        base = src_dirs[src_label]                         # каталог CSV этого среза — передаём явно
         vd: dict[str, str] = {}
         for k in keys:
             _fn, _lbl, csvf = _CHARTS[k]
-            if k in ("by_source", "employment") and src != "all":
+            if k in ("by_source", "employment") and src_label != "all":
                 continue                    # межпортальные срезы — только в общем
             if not (base / csvf).exists():
                 continue                                   # у источника нет данных для графика
@@ -187,7 +190,7 @@ def build_dashboard() -> None:
             # них 66 в скрытых панелях (13 графиков × 5 срезов). Отдаём чистые данные,
             # а строит их dashboard.js по факту показа панели.
             vd[k] = pio.to_json(_fn(base))
-        variants[src] = vd
+        variants[src_label] = vd
 
     # Динамическая статистика — без хардкода
     with open(REPORTS_DIR / "01_cities.csv", encoding="utf-8-sig") as f:

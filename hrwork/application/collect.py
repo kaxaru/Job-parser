@@ -23,7 +23,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -39,7 +39,7 @@ from hrwork.infrastructure import storage
 from hrwork.infrastructure.net.proxy import load_proxies, mask_proxy
 from hrwork.infrastructure.sources import get_source
 from hrwork.infrastructure.sources.base import ListIncomplete
-from hrwork.infrastructure.storage import JsonVacancyRepository, VacancyRecord, run_status
+from hrwork.infrastructure.storage import VacancyRecord, run_status, vacancy_repository
 
 #: Статусы источника в отчёте. `degraded` — срез просел (записи перенесены из кеша),
 #: `failed` — адаптер упал или отдал неполный список, `disabled` — убран из SOURCES.
@@ -61,7 +61,8 @@ class SourceOutcome:
     `fresh` — сколько портал отдал СЕЙЧАС (pre-dedup; база следующего гейта — `fresh + carried`),
     `prior` — прошлый объём источника, `carried` — сколько его прошлых записей реально
     попало в сохранённый срез, `total` — сколько записей источника осталось в кеше после
-    кросс-портального дедупа, `enriched` — из них с полным описанием."""
+    кросс-портального дедупа, `enriched` — из них с полным описанием (флаг `enriched`;
+    непустой `description_html` у hirify/talanto — tldr-заглушка, а не полное описание)."""
     name: str
     status: str
     fresh: int
@@ -132,31 +133,6 @@ def is_source_collapsed(fresh: int, prior: int, *, min_ratio: float,
     return prior >= sanity_min and fresh < prior * min_ratio
 
 
-def degraded_source(by_src: Mapping[str, int], prior_by_src: Mapping[str, int],
-                    active: Collection[str], *, min_ratio: float,
-                    sanity_min: int) -> str | None:
-    """Первый ВКЛЮЧЁННЫЙ источник, просевший ниже `min_ratio` от прошлого среза (при
-    заметном прошлом объёме >= `sanity_min`) — признак блока/сбоя. Иначе None.
-
-    `active` — сегодняшний config.SOURCES. Источник, которого там больше НЕТ, гейт не смотрит:
-    его сегодняшний ноль — следствие нашего же решения, а не блока портала.
-
-    Источник, который в `active` ЕСТЬ, а данных не дал (протух токен, блок, сужение фильтров),
-    просадкой остаётся: ради этого случая гейт и существует.
-
-    Пороги передаются явно, а не берутся из модуля: `hh.py::_degraded_source` обязан
-    считать по СВОИМ атрибутам модуля (их подменяют тесты и `.env`), иначе порог брался бы
-    из import-time снимка и подмена не действовала."""
-    enabled = set(active)
-    for src, prev_n in prior_by_src.items():
-        if src not in enabled:
-            continue
-        if is_source_collapsed(by_src.get(src, 0), prev_n,
-                               min_ratio=min_ratio, sanity_min=sanity_min):
-            return src
-    return None
-
-
 def prior_source_counts(prev_records: Sequence[VacancyRecord]) -> Counter[str]:
     """Прошлые объёмы по источникам ДЛЯ ГЕЙТА — до кросс-портального дедупа, потому что
     сегодняшние объёмы тоже считаются до дедупа: сравнивать надо одноимённое с одноимённым.
@@ -181,9 +157,14 @@ def _run_prior_counts(report: Mapping[str, Any]) -> Counter[str] | None:
     и это буквально `fresh`. Складывать обязательно: после переноса записи источника живут
     в кеше, и база «только fresh» обнулила бы защиту на следующий день — портал, отдавший
     вчера 0 и получивший 1000 из переноса, сегодня отдал бы 100, и это прошло бы как «рост
-    с нуля», потеряв 900 записей. Пропущенный прогон (`skipped`) свежих объёмов не несёт —
-    тогда None и гейт уходит на meta, иначе база обнулялась бы после каждого «кеш свежий»."""
-    if report.get('status') == RUN_SKIPPED:
+    с нуля», потеряв 900 записей.
+
+    Базой считается ТОЛЬКО прогон, который реально записал кеш (`saved is True`).
+    Пропуск (`skipped`) и полный отказ (`failed`) пишут отчёт с `fresh=0, carried=0,
+    saved=False`: приняв их за базу, следующий гейт сравнил бы сегодняшний срез с нулём
+    (prior=0 -> просадка невидима) и сохранил бы кеш без записей упавшего источника. Для
+    таких отчётов — None, и `_prior_by_source` уходит на `cache_meta.json`/прошлые записи."""
+    if report.get('status') in (RUN_SKIPPED, RUN_FAILED) or report.get('saved') is not True:
         return None
     raw: Any = report.get('sources')
     if not isinstance(raw, dict):
@@ -203,12 +184,13 @@ def _run_prior_counts(report: Mapping[str, Any]) -> Counter[str] | None:
 
 
 def _prior_by_source(prev_records: Sequence[VacancyRecord]) -> Counter[str]:
-    """База сравнения гейта: объёмы прошлого прогона из `collect_run.json`,
-    иначе `cache_meta.json::pre_dedup_by_source` / post-dedup кеш.
+    """База сравнения гейта: объёмы прошлого УДАЧНОГО (сохранённого) прогона из
+    `collect_run.json`, иначе `cache_meta.json::pre_dedup_by_source` / post-dedup кеш.
 
     Приоритет у отчёта: он помнит объём КАЖДОГО источника, включая перенесённые записи,
-    и пишется на КАЖДОМ прогоне, а `pre_dedup_by_source` — только удачном (битая/устаревшая
-    meta иначе молча съезжает на мягкий post-dedup фолбэк)."""
+    а `pre_dedup_by_source` есть только у среза, записанного версией с этим ключом.
+    Отчёт `failed`/`skipped` и любой отчёт с `saved=false` базу не даёт: его нули означали
+    бы «у источника ничего не было», просадка стала бы невидимой."""
     from_run = _run_prior_counts(run_status.load_collect_run())
     if from_run is not None:
         return from_run
@@ -333,7 +315,7 @@ async def run_collect(force: bool = False) -> CollectReport:
     """Один прогон сбора. Возвращает отчёт; сохранение кеша — часть прогона."""
     started_at = storage.now_iso()
     cache_before = _cache_before()
-    repo = JsonVacancyRepository()
+    repo = vacancy_repository()      # единственная точка создания (DIP): подмена бэкенда — там
 
     if storage.cache_valid(force):
         records = repo.load()
@@ -348,7 +330,7 @@ async def run_collect(force: bool = False) -> CollectReport:
     # Источники — параллельно, как и раньше: коллектор не знает про их классы, только имена.
     runs = await asyncio.gather(*(_collect_one(name, proxies) for name in SOURCES))
     fresh = _merge_fresh(runs)
-    fresh_by_src = Counter(r.vacancy.source for r in fresh)
+    fresh_by_src: Counter[str] = Counter(r.vacancy.source for r in fresh)
     # Один `repo.load()` на прогон: и база гейта (фолбэк), и перенос прошлых записей.
     prev_records = repo.load() if repo.exists() else []
 
@@ -400,14 +382,17 @@ async def run_collect(force: bool = False) -> CollectReport:
 
     # Кросс-портальный дедуп — строго ПОСЛЕ подсчёта здоровья источников: гейт меряет
     # «портал отдал привычный объём?», и подсовывать ему уже прореженные счётчики нельзя.
-    pre_dedup_by_source = Counter(r.vacancy.source for r in merged)
+    pre_dedup_by_source: Counter[str] = Counter(r.vacancy.source for r in merged)
     items, dropped = dedup_cross_source(merged, SOURCES)
     if dropped:
         log.info('Дедуп между порталами: снято {} копий ({}) — осталось {}',
                  sum(dropped.values()),
                  ', '.join(f'{k}: {v}' for k, v in dropped.most_common()), len(items))
-    totals = Counter(r.vacancy.source for r in items)
-    enriched = Counter(r.vacancy.source for r in items if r.enriched or r.description_html)
+    totals: Counter[str] = Counter(r.vacancy.source for r in items)
+    # Полное описание — это флаг `enriched`, а не наличие html: hirify/talanto кладут в
+    # `description_html` tldr/meta-заголовок, и «есть html» давало 100 % покрытия в отчёте
+    # при реально неполном. tldr-заглушки учтены флагом `enriched=False` у источника.
+    enriched: Counter[str] = Counter(r.vacancy.source for r in items if r.enriched)
     log.success('Всего уникальных: {} вакансий  ({})', len(items),
                 ', '.join(f'{k}: {v}' for k, v in totals.items()))
     # pre_dedup_by_source — объёмы ДО дедупа (свежие + перенесённые): база сравнения

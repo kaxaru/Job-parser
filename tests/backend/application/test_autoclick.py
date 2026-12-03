@@ -28,6 +28,7 @@ from hrwork.application.apply import worker as apply_worker
 from hrwork.application.apply.ab_split import PoolInputs
 from hrwork.application.apply.autoclick import pick_candidates
 from hrwork.application.apply.candidates import ApplyTier, OutOfScope, out_of_scope
+from hrwork.application.apply.outcome import ApplyOutcome
 from hrwork.application.apply.runtime import lock, quota, watchdog
 from hrwork.application.apply.runtime.quota import applied_today
 from hrwork.config import log
@@ -1203,6 +1204,51 @@ def test_apply_resets_the_unconfirmed_streak(batch_env, monkeypatch):
     assert len(seq) == 15                 # 3 отклика × 5 карточек: до порога 5 не доходит
 
 
+@pytest.mark.parametrize("noise", [ApplyOutcome.FORM, ApplyOutcome.ALREADY])
+def test_form_and_already_do_not_reset_the_unconfirmed_streak(batch_env, monkeypatch, noise):
+    """FORM/ALREADY ничего не отправили — значит, не доказывают, что поток HH жив (P1.5).
+
+    До правки каждый опросник/«уже откликались» обнулял серию, и прогон продолжал кликать
+    в стену: U U FORM U U FORM … до порога не доходил никогда. Порог здесь намеренно мал (3) —
+    чтобы чередование уложилось в несколько карточек и ожидание читалось литералом."""
+    monkeypatch.setattr(autoclick, "APPLY_UNCONFIRMED_STREAK_MAX", 3)
+    tried = []
+
+    def one_noise(page, cand, **kw):
+        out = noise if int(cand.id) == 1 else autoclick.ApplyOutcome.UNCONFIRMED
+        tried.append(out)
+        return out
+
+    monkeypatch.setattr(autoclick, "apply_one", one_noise)
+    assert autoclick._apply_batch(page=None, apply_limit=20, daily_cap=200) == 0
+    assert tried == [autoclick.ApplyOutcome.UNCONFIRMED, noise,
+                     autoclick.ApplyOutcome.UNCONFIRMED, autoclick.ApplyOutcome.UNCONFIRMED]
+
+
+def test_a_raising_card_does_not_break_the_batch(batch_env, monkeypatch):
+    """Исключение `apply_one` на одной карточке не имеет права оборвать прогон (P2.23).
+
+    Карточка засчитывается пропуском, следующая обрабатывается, а отклики доезжают до
+    отметки/квоты/журнала: удаление `try/except` в батче ломает именно этот тест."""
+    tried = []
+    summary = []
+
+    def first_raises(page, cand, **kw):
+        tried.append(cand.id)
+        if cand.id == "0":
+            raise RuntimeError("смена вёрстки HH")
+        return autoclick.ApplyOutcome.APPLIED
+
+    monkeypatch.setattr(autoclick, "apply_one", first_raises)
+    monkeypatch.setattr(autoclick, "_run_summary",
+                        lambda *a: summary.append(a) or ("info", "сводка"))
+    assert autoclick._apply_batch(page=None, apply_limit=2, daily_cap=200) == 2
+    assert tried == ["0", "1", "2"]
+    assert batch_env["applied"] == ["1", "2"]          # отметки обоих откликов
+    assert batch_env["quota"] == 2                     # квота — по факту откликов
+    assert summary == [(2, 1, 0, 0, 0, 0)]              # упавшая карточка — пропуск в сводке
+
+
 def test_batch_target_is_clamped_by_the_rolling_window_room(batch_env, monkeypatch):
     """43 отклика за сутки при потолке 45 -> цель 10 урезается до 2: выше потолка HH отклики
     не подтверждает, и лишние клики — только бот-сигналы."""
@@ -1721,6 +1767,30 @@ def test_anonymous_marker_in_the_header_is_anonymous(monkeypatch):
     assert browser._session_state(_HomePage(anon=1)) is browser.LoginState.ANONYMOUS
 
 
+def test_anonymous_login_link_without_data_qa_is_anonymous(monkeypatch):
+    """03.12.2026: живая шапка HH отдаёт «Войти» ссылкой без data-qa; старый маркер
+    не видел её, сессия считалась LOGGED_IN, и apply кликал в редирект на /account/login."""
+    monkeypatch.setattr(browser, "_goto", lambda *a, **k: True)
+
+    class _LoginLinkPage:
+        url = "https://hh.ru/"
+
+        def wait_for_selector(self, *_a, **_k) -> None:
+            pass
+
+        def wait_for_timeout(self, *_a) -> None:
+            pass
+
+        def locator(self, selector):
+            class _Count:
+                def count(self) -> int:
+                    return 1 if 'a[href*="/account/login"]' in selector else 0
+            return _Count()
+
+    assert (browser._session_state(_LoginLinkPage())
+            is browser.LoginState.ANONYMOUS)
+
+
 def test_no_anonymous_marker_is_logged_in(monkeypatch):
     monkeypatch.setattr(browser, "_goto", lambda *a, **k: True)
     saved: list[str] = []
@@ -1803,13 +1873,80 @@ def test_unreadable_page_is_skipped_without_clicking(monkeypatch, log_lines):
     `is_captcha` при этом НЕ меняется: нечитаемая страница по решению владельца не «капча»
     (`test_captcha_guard.py::test_unreadable_page_is_not_captcha`). Но и кликать вслепую
     нельзя: ложное «не капча» — инцидент 28.07 (35 карточек и полсотни анкет под капчей)."""
-    monkeypatch.setattr(browser, "_goto", lambda *a, **k: None)
+    monkeypatch.setattr(browser, "_goto", lambda *a, **k: True)
     page = _UnreadablePage()
     cand = autoclick.Candidate(id="1", name="Python-разработчик", url="https://hh.ru/vacancy/1")
     assert autoclick.apply_one(page, cand) is autoclick.ApplyOutcome.SKIP
     assert page.touched == []
     assert log_lines == ["1: состояние страницы неизвестно (url не читается) — пропускаю, "
                          "вслепую не кликаю"]
+
+
+# ═══════════ Навигация не подтверждена: чужую карточку не читаем (P1.6) ═══════════
+# `_goto` возвращал True по одному `#HH-React-Root`. После исключения в `page.goto` в DOM
+# остаётся ПРЕДЫДУЩАЯ вакансия HH — её корень проходил проверку, и `apply_one` читал старую
+# карточку под новым id: ложное ALREADY (пометили отклик по чужой странице) либо клик не туда.
+
+class _StalePage:
+    """`goto` падает, но React-корень ПРЕДЫДУЩЕЙ вакансии на месте — и url остался старым."""
+
+    def __init__(self, url: str):
+        self.url = url
+        self.gotos: list[str] = []
+        self.touched: list[str] = []
+
+    def goto(self, url: str, wait_until: str | None = None) -> None:
+        self.gotos.append(url)
+        raise RuntimeError("net::ERR_CONNECTION_RESET")
+
+    def wait_for_selector(self, selector: str, timeout: int | None = None) -> None:
+        return None                     # корень СТАРОЙ страницы уже в DOM
+
+    def wait_for_timeout(self, ms: int) -> None:
+        return None
+
+    def title(self) -> str:
+        return ""
+
+    def inner_text(self, selector: str) -> str:
+        return ""
+
+    def locator(self, selector: str) -> "_FakeEl":
+        self.touched.append(selector)
+        raise AssertionError("чтение/клик по чужой вакансии")
+
+
+def test_failed_navigation_keeps_the_stale_page_untouched(monkeypatch, log_lines):
+    """`page.goto` упал, старый `#HH-React-Root` на месте -> `_goto` False, `apply_one` SKIP.
+
+    Кнопку отклика на старой странице НЕ ищем: её «есть»/«чат» принадлежат прошлой вакансии,
+    и ответ по ним записался бы под новым id (P1.6)."""
+    page = _StalePage(url="https://hh.ru/vacancy/OLD")
+    cand = autoclick.Candidate(id="1", name="Python-разработчик", url="https://hh.ru/vacancy/1")
+    assert autoclick.apply_one(page, cand) is autoclick.ApplyOutcome.SKIP
+    assert page.gotos == ["https://hh.ru/vacancy/1"] * 3     # три попытки `_goto`, все неудачные
+    assert page.touched == []
+    assert log_lines == ["1: страница вакансии не открылась — пропускаю, карточку не читаю"]
+
+
+def test_goto_accepts_the_requested_page_with_extra_query():
+    """Успех — это ЗАПРОШЕННЫЙ документ: query и якорь HH добавляет сам, хост и путь те же.
+
+    Иначе проверка URL рвала бы навигацию на каждом `?hhtmFrom=` и прогон вставал бы
+    «страница не открылась» на живой сессии."""
+    class _Landed:
+        url = "https://hh.ru/vacancy/1?from=vacancy_search_list#top"
+
+        def goto(self, url: str, wait_until: str | None = None) -> None:
+            return None
+
+        def wait_for_selector(self, selector: str, timeout: int | None = None) -> None:
+            return None
+
+        def wait_for_timeout(self, ms: int) -> None:
+            return None
+
+    assert browser._goto(_Landed(), "https://hh.ru/vacancy/1") is True
 
 
 # ═══════ Клик был, а подтверждения нет: UNCONFIRMED, а не общий SKIP (23.09.2026) ═══════════
@@ -1862,7 +1999,7 @@ def test_click_without_confirmation_is_unconfirmed_not_skip(monkeypatch):
     «Откликнуться нельзя» (архив/внешний сайт) и «клик ушёл, подтверждения нет» — разные
     факты: 23.09.2026 33 таких отказа шли под общим ярлыком, прогон не видел упора в потолок
     HH и продолжал кликать в стену."""
-    monkeypatch.setattr(browser, "_goto", lambda *a, **k: None)
+    monkeypatch.setattr(browser, "_goto", lambda *a, **k: True)
     monkeypatch.setattr(browser, "is_captcha", lambda page: False)
     monkeypatch.setattr(selectors, "wait_response_confirmed", lambda page: False)
     monkeypatch.setattr(autoclick, "_submit_diag", lambda page: "сабмит=нет")

@@ -6,9 +6,11 @@ Python -> JSON -> feed-data.js. Всё in-memory: репозиторий, store,
 подменены, поэтому ни сети, ни браузера, ни записи в реальный data/.
 """
 import json
+import re
 
 import pytest
 
+from hrwork.domain.country import Country
 from hrwork.domain.experience import Experience
 from hrwork.domain.models import Vacancy
 from hrwork.domain.role import Role
@@ -61,7 +63,7 @@ class _Repo:
 
 
 def _record(vid, *, name, city, employer, source, mid, currency, exp, schedule,
-            techs, role, url, desc="", req=""):
+            techs, role, url, desc="", req="", countries=()):
     v = Vacancy(
         id=vid, name=name, city=city, city_id="1",
         salary=Salary(mid, None, currency) if mid is not None else None,
@@ -70,6 +72,7 @@ def _record(vid, *, name, city, employer, source, mid, currency, exp, schedule,
         techs=list(techs), role=role, employer=employer,
         created_at="2026-06-01T00:00:00+00:00", responses=7 if vid == "v1" else None,
         source=source,
+        countries=Country.many(countries),
     )
     return VacancyRecord(vacancy=v, url=url, description_html=desc, requirement=req)
 
@@ -556,6 +559,102 @@ def test_exp_chips_are_rendered_from_exp_labels(tmp_path):
     assert '<input type="checkbox" class="lang-cb exp-cb" id="exp-1" value="moreThan6">' in html
     assert '<label class="lang-label" for="exp-1">Сеньор</label>' in html
     assert "1–3 года" not in html          # старых литералов в шаблоне не осталось
+
+
+def test_country_chips_are_sibling_pills_with_unique_ids(tmp_path):
+    """Страны — чипы `chip_grid` (P2.1, 03.12.2026): `<input>` стоит ПЕРЕД `<label for>`.
+
+    Вложенный `<label><input></label>` не активировал `input:checked + .lang-label` и
+    `input:focus-visible + .lang-label`: выбранная страна и клавиатурный фокус выглядели
+    как все остальные. Пустой пункт остаётся отдельным чипом с value="" и видимой подписью
+    «Не указано»."""
+    records = [
+        _record("g", name="Python Backend", city="Berlin", employer="Acme", source="hirify",
+                mid=None, currency="", exp="between1And3", schedule="remote",
+                techs=["Python"], role=Role.BACKEND, url="https://hirify.io/g",
+                countries=["Germany"]),
+    ]
+    _, html = _build_feed_files(tmp_path, records=records)
+    # Между input и label — только пробелы: именно соседство включает `:checked +`.
+    assert ('<input type="checkbox" class="country-cb" id="country-0" value="Germany">\n'
+            '      <label class="lang-label" for="country-0">Germany</label>') in html
+    assert ('<input type="checkbox" class="country-cb" id="country-unknown" value="">\n'
+            '        <label class="lang-label" for="country-unknown">Не указано (0)</label>') in html
+    assert '<label class="lang-label"><input' not in html
+    assert re.findall(r'id="(country-[^"]+)"', html) == [
+        "country-group", "country-sel", "country-summary", "country-clear",
+        "country-0", "country-unknown",
+    ]
+
+
+@pytest.mark.parametrize("second_countries, expected", [
+    ([], "Не указано (1)"),
+    (["Poland"], "Не указано (0)"),
+])
+def test_country_unknown_pill_counts_cards_without_country(tmp_path, second_countries, expected):
+    """P2.7 (03.12.2026): число в пункте — фактическое, из записей, а не константа.
+
+    Первая карточка называет страну, вторая — по параметру. Число обязано меняться вместе
+    с данными: иначе «Не указано (N)» врёт ровно в том сценарии, ради которого заведено
+    (ACL источника перестал отдавать страны или кеш пересобран без поля)."""
+    records = [
+        _record("de", name="Python Backend", city="Berlin", employer="Acme", source="hirify",
+                mid=None, currency="", exp="between1And3", schedule="remote",
+                techs=["Python"], role=Role.BACKEND, url="https://hirify.io/de",
+                countries=["Germany"]),
+        _record("p", name="Data Analyst", city="Warsaw", employer="Beta", source="hirify",
+                mid=None, currency="", exp="between1And3", schedule="office",
+                techs=["SQL"], role=Role.ANALYST, url="https://hirify.io/p",
+                countries=second_countries),
+    ]
+    _, html = _build_feed_files(tmp_path, records=records)
+    assert f'<label class="lang-label" for="country-unknown">{expected}</label>' in html
+
+
+def test_feed_logs_country_coverage_per_source(tmp_path):
+    """P2.7: покрытие стран видно в ЭКСПЛУАТАЦИИ, а не только по глазам в выдаче.
+
+    Обе карточки `_records()` без страны (v1 — hh, v2 — hirify), поэтому лог обязан назвать
+    и общий итог, и разрез по источникам: по нему видно, какой ACL перестал отдавать поле."""
+    lines: list[str] = []
+    sink = feed.log.add(lambda m: lines.append(m.record["message"]), level="INFO")
+    try:
+        _build_feed_files(tmp_path)
+    finally:
+        feed.log.remove(sink)
+    assert "Страны найма: 2 из 2 карточек без страны (100%) — hh: 1, hirify: 1" in lines
+
+
+@pytest.mark.parametrize("asset", ("feed.css", "feed-data.js", "feed.js"))
+def test_feed_version_is_shared_by_every_browser_asset(tmp_path, asset):
+    """P2.6 (03.12.2026): одна версия сборки на HTML и JS-мост, без второго источника.
+
+    `feed-desc.js` грузится лениво из `marks.js`; без `?v=` после пересборки браузер отдавал
+    старый файл, и модалка показывала «Описание не собрано». Версия — время сборки, а не
+    mtime feed.js: без esbuild бандл не пересобирается, а описания меняются."""
+    data_js, html = _build_feed_files(tmp_path)
+    match = re.search(r"window\.FEED_VERSION = (\d+);", html)
+    assert match is not None
+    version = int(match.group(1))
+    assert version > 0
+    assert f"{asset}?v={version}" in html
+    # Второй копии версии в данных нет: JS читает её из window, а не из feed-data.js.
+    assert "const FEED_VERSION" not in data_js
+
+
+def test_feed_css_hides_country_pills_and_bounds_the_picker(tmp_path):
+    """P1.1/P2.3/P2.5 (03.12.2026): правила в СГЕНЕРИРОВАННОМ feed.css.
+
+    `.lang-label[hidden]` обязан перебить авторский display:inline-block, иначе невидимые
+    страны остаются на экране (P1.1); тело выпадашки ограничено по высоте, иначе 341 страна
+    растягивает документ на 2273 px (P2.3); disabled-кнопка нейтральна и не красится
+    ховером (P2.5)."""
+    _build_feed_files(tmp_path)
+    css = (tmp_path / "data" / "feed.css").read_text(encoding="utf-8")
+    assert ".lang-label[hidden] { display: none; }" in css
+    assert "max-height: 60vh;" in css
+    assert "overflow-y: auto;" in css
+    assert ".sched-btn:disabled,\n.sched-btn:disabled:hover { background: transparent;" in css
 
 
 def test_dead_resume_exps_bridge_is_gone(feed_globals):

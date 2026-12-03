@@ -253,7 +253,16 @@ header h1 { font-size: var(--fs-xl); color: var(--title); }
 /* «Язык»/«Роль» — выпадашки с пилюлями внутри (24.09.2026): тело — сетка пилюль в строку с
    переносом, а не столбец, как у списка валют (14/18 пилюль столбцом — это экран высоты).
    Подпись выбранного — заливкой, как у активной пилюли: иначе свёрнутый фильтр не виден. */
-.pick-sel > .multi-sel-body { flex-direction: row; flex-wrap: wrap; width: 440px; max-width: calc(100vw - 32px); }
+/* Высота ограничена: у страны 341 пилюля, без потолка тело выпадашки растягивало документ
+   на 2273 px (P2.3, 03.12.2026). Прокручивается САМ список, страница под ним не растёт. */
+.pick-sel > .multi-sel-body {
+  flex-direction: row;
+  flex-wrap: wrap;
+  width: 440px;
+  max-width: calc(100vw - 32px);
+  max-height: 60vh;
+  overflow-y: auto;
+}
 .pick-sel > summary.active { background: var(--accent); border-color: var(--accent); color: #fff; }
 .pick-row { display: flex; align-items: center; gap: 8px; }
 /* Строка периода «Мои» появляется только в режиме «Мои»: display:flex у .sched-btns иначе
@@ -293,6 +302,10 @@ header h1 { font-size: var(--fs-xl); color: var(--title); }
 }
 .lang-label:hover { border-color: var(--accent); color: var(--accent); }
 .lang-label:active { transform: translateY(1px); }
+/* main.js::syncCountryOptions прячет недоступные страны атрибутом hidden, но авторский
+   display:inline-block выше перебивает UA-правило [hidden]: скрытые пилюли оставались
+   на экране и кликабельными (P1.1, 03.12.2026). */
+.lang-label[hidden] { display: none; }
 .lang-grid input[type=checkbox]:checked + .lang-label {
   background: var(--accent);
   border-color: var(--accent);
@@ -382,6 +395,11 @@ input[type=range] { width: 160px; accent-color: var(--accent); cursor: pointer; 
 }
 .sched-btn:hover { background: var(--grid); color: var(--text); }
 .sched-btn.active { background: var(--accent); color: #fff; }
+/* Выключенная кнопка не должна выглядеть нажатой: «Скрыть откликнутые» гаснет в режиме
+   «Мои», и ховер продолжал её красить (P2.5, 03.12.2026). Специфичность :disabled и
+   :disabled:hover равна/выше правил .active и :hover, а стоят они ниже — поэтому выигрывают. */
+.sched-btn:disabled,
+.sched-btn:disabled:hover { background: transparent; color: var(--muted); opacity: .45; cursor: default; }
 
 /* Календарь «Мои отклики»: date-инпуты внутри .sched-btns */
 .date-input {

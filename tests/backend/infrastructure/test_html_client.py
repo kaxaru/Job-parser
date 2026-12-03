@@ -13,7 +13,7 @@ from hrwork.infrastructure.sources.hh import (
     _rebuild_techs,
     _record_from_search_item,
 )
-from hrwork.infrastructure.storage import VacancyRecord
+from hrwork.infrastructure.storage import VacancyRecord, files
 from hrwork.infrastructure.storage.repository import JsonVacancyRepository
 
 
@@ -112,6 +112,7 @@ def test_enrich_success_overwrites(monkeypatch):
     assert rec.requirement == "python docker"
     assert rec.description_html == "<p>новое</p>"
     assert rec.enriched is True                       # успех помечает запись обогащённой
+    assert rec.detect_text == "Dev python docker"     # ровно текст, ушедший в build_vacancy
     assert "Python" in rec.vacancy.techs              # техи пере-собраны из текста карточки
 
 
@@ -139,6 +140,7 @@ def test_enrich_uses_cache_and_fetches_only_changed(monkeypatch):
     assert r1.requirement == "java"                   # текст карточки тоже восстановлен
     assert r1.enriched is True
     assert "Java" in r1.vacancy.techs                 # техи пере-собраны из кешированного текста
+    assert r1.detect_text == "Dev java"               # тот же текст сохранён в записи (`_dt`)
     assert r2.description_html == "<p>fresh 2</p>"     # переоткрытую дозагрузили
     assert r2.enriched is True
 
@@ -151,6 +153,7 @@ def test_record_from_search_item_sets_sig_and_domain():
     r = _record_from_search_item(item, city="Москва", city_id="1")
     assert r.sig == "2026-05-02T00:00:00+03:00"       # publicationTime приоритетнее
     assert r.enriched is False                        # до enrich описания нет
+    assert r.detect_text == "Python Dev"              # ровно текст стадии 1 (тайтл)
     v = r.vacancy
     assert v.id == "42"
     assert v.city == "Москва"                         # город — из поиска, не из area
@@ -223,3 +226,41 @@ def test_portal_answer_survives_a_save_load_roundtrip():
     back = JsonVacancyRepository._from_dict({**raw, "_ev": "устаревшая-сигнатура"})
     assert back.portal_employment == (Employment.LABOR_CODE, Employment.CIVIL_CONTRACT)
     assert back.vacancy.employment == (Employment.LABOR_CODE, Employment.CIVIL_CONTRACT)
+
+
+# ── Чужие записи в кеше: enrich hh не затирает их доменные поля (P1.3) ───────────────
+
+def test_rebuild_keeps_countries_and_employment_of_a_non_hh_record(tmp_path, monkeypatch):
+    """`hh.py enrich` прогоняет ВСЕ записи кеша: id чужого источника может совпасть с id
+    вакансии hh, и карточка приходит по чужой записи. Пересборка из её текста не вправе
+    обнулять страны найма и формы оформления, которые источник уже установил: `_to_dict`
+    пишет их из `Vacancy`, поэтому один enrich безвозвратно терял их на диске (P1.3)."""
+    rec = VacancyRecord(
+        vacancy=build_vacancy(
+            vid="42", name="Backend Engineer", city="Берлин", city_id="de",
+            salary=None, experience=None, schedule=Schedule.REMOTE,
+            detect_text="Backend Engineer", employer="Acme", created_at=None,
+            published_at=None, responses=None, source="hirify",
+            countries=("Германия", "Польша")),
+        url="https://hirify.me/jobs/42")
+    rec.vacancy.employment = (Employment.SELF_EMPLOYED,)     # так запись пришла из кеша
+
+    client = HHHtmlClient()
+
+    async def foreign_card(vac_id):
+        return "python docker", "<p>fresh</p>"
+
+    monkeypatch.setattr(client, "_fetch_detail", foreign_card)
+    monkeypatch.setattr(storage, "load_desc_cache", lambda: {})  # не читаем реальный data/
+    asyncio.run(client.run_enrich([rec]))
+
+    monkeypatch.setattr(files, "META_FILE", tmp_path / "cache_meta.json")
+    repo = JsonVacancyRepository(tmp_path / "vacancies_raw.json")
+    repo.save([rec])
+    back = repo.load()[0]
+
+    assert back.requirement == "python docker"    # enrich действительно прогнал пересборку
+    assert back.vacancy.source == "hirify"
+    assert [c.name for c in back.vacancy.countries] == ["Германия", "Польша"]
+    assert back.vacancy.employment == (Employment.SELF_EMPLOYED,)
+    assert "Python" in back.vacancy.techs         # техи hh по-прежнему собраны из текста

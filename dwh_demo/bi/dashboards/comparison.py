@@ -2,6 +2,8 @@
 (было: add_clickhouse_mb + extend_compare_dashboard)."""
 from __future__ import annotations
 
+from etl.domain import NO_CITY_LABEL
+
 from ..client import MetabaseClient
 from ..config import CH_ENGINE, CH_NAME, PG_ENGINE, PG_NAME
 from .base import REMOTE_LIKE, RUB, bar, layout
@@ -35,8 +37,15 @@ class ComparisonDashboard:
             "ch_exp": (f"Зарплата по опыту · ClickHouse (avgMerge){RUB}", ch, "SELECT exp_bucket AS experience, floor(avgMerge(avg_min_rub) + 0.5) AS avg_salary_min_rub, floor(avgMerge(avg_max_rub) + 0.5) AS avg_salary_max_rub FROM hh.salary_by_exp GROUP BY exp_bucket ORDER BY avg_salary_max_rub", "bar", _SAL_VIZ),
             "pg_emp": ("Топ-15 работодателей · Postgres", pg, "SELECT employer, vacancies FROM mart.top_employers ORDER BY vacancies DESC LIMIT 15", "row", emp),
             "ch_emp": ("Топ-15 работодателей · ClickHouse", ch, "SELECT employer, count() AS vacancies FROM hh.vacancies WHERE isNotNull(employer) GROUP BY employer ORDER BY vacancies DESC LIMIT 15", "row", emp),
-            "pg_cit": (f"Города · Postgres{RUB}", pg, "SELECT city, vacancies, with_salary_rub, avg_salary_max_rub, remote_share_pct AS remote_like_share_pct FROM mart.city_stats ORDER BY vacancies DESC LIMIT 15", "table", None),
-            "ch_cit": (f"Города · ClickHouse{RUB}", ch, "SELECT city, count() AS vacancies, countIf(isNotNull(salary_min_rub) AND isNotNull(salary_max_rub)) AS with_salary_rub, floor(avgIf(salary_max_rub, isNotNull(salary_min_rub) AND isNotNull(salary_max_rub)) + 0.5) AS avg_salary_max_rub, round(100.0*countIf(is_remote=1)/count(),1) AS remote_like_share_pct FROM hh.vacancies WHERE isNotNull(city) GROUP BY city ORDER BY vacancies DESC LIMIT 15", "table", None),
+            # «Города» считают ОДИН набор строк в обоих движках. `mart.city_stats` группирует
+            # отсутствующую локацию в бакет `не указана` (LEFT JOIN на измерение), поэтому
+            # ClickHouse обязан сделать то же `coalesce`: `WHERE isNotNull(city)` выбрасывал
+            # бакет целиком, и LIMIT 15 выбирал другие строки.
+            # Вторичная сортировка по `city` фиксирует границу топа на ничьих — иначе
+            # два движка могут показать разные 15-е строки. Подпись бакета — доменная
+            # константа, а не второй литерал.
+            "pg_cit": (f"Города · Postgres{RUB}", pg, "SELECT city, vacancies, with_salary_rub, avg_salary_max_rub, remote_share_pct AS remote_like_share_pct FROM mart.city_stats ORDER BY vacancies DESC, city LIMIT 15", "table", None),
+            "ch_cit": (f"Города · ClickHouse{RUB}", ch, f"SELECT coalesce(v.city, '{NO_CITY_LABEL}') AS city, count() AS vacancies, countIf(isNotNull(v.salary_min_rub) AND isNotNull(v.salary_max_rub)) AS with_salary_rub, floor(avgIf(v.salary_max_rub, isNotNull(v.salary_min_rub) AND isNotNull(v.salary_max_rub)) + 0.5) AS avg_salary_max_rub, round(100.0*countIf(v.is_remote=1)/count(),1) AS remote_like_share_pct FROM hh.vacancies v GROUP BY coalesce(v.city, '{NO_CITY_LABEL}') ORDER BY vacancies DESC, city LIMIT 15", "table", None),
         }
         ids = {k: client.create_card(n, db, sql, disp, viz) for k, (n, db, sql, disp, viz) in cards.items()}
 

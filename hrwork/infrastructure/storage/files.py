@@ -57,13 +57,6 @@ def load_raw() -> list[dict[str, Any]]:
     return items
 
 
-def save_raw(items: list[dict[str, Any]]) -> None:
-    # Атомарно (tmp + os.replace): крэш посреди записи не портит единственный файл
-    # многочасового сбора.
-    atomic_write_json(RAW_FILE, items)
-    save_meta(len(items))
-
-
 @lru_cache(maxsize=2)
 def _load_desc_cache_for(_path: str, _mtime_ns: int, _size: int) -> dict[str, dict[str, Any]]:
     """Кеш описаний из прошлого сбора: {id: запись}.

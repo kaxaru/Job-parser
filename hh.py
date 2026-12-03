@@ -17,20 +17,12 @@ HH.ru Job Market Analyzer — рынок труда для программис�
 """
 import argparse
 import asyncio
-from collections import Counter
-from collections.abc import Collection
 from enum import Enum
 from typing import Any
 
-from hrwork.application.collect import (
-    degraded_source,
-    prior_source_counts,
-    run_collect,
-)
+from hrwork.application.collect import run_collect
 from hrwork.config import (
     ACCOUNT,
-    COLLECT_MIN_RATIO,
-    COLLECT_SANITY_MIN,
     HH_DAILY_APPLY_CAP,
     RAW_FILE,
     SERVE_PORT,
@@ -39,36 +31,8 @@ from hrwork.config import (
 from hrwork.domain.account import HhAccount
 from hrwork.infrastructure.net.proxy import load_proxies
 from hrwork.infrastructure.sources.hh import HHHtmlClient
-from hrwork.infrastructure.storage import JsonVacancyRepository, VacancyRecord, VacancyRepository
+from hrwork.infrastructure.storage import VacancyRecord, vacancy_repository
 from hrwork.presentation.views.reporter import run_reports
-
-
-def _degraded_source(by_src: Counter[str], prior_by_src: Counter[str],
-                     active: Collection[str]) -> str | None:
-    """Первый ВКЛЮЧЁННЫЙ источник, просевший ниже COLLECT_MIN_RATIO от прошлого среза (при
-    заметном прошлом объёме >= COLLECT_SANITY_MIN) — признак блока/сбоя. Иначе None.
-
-    Логика переехала в `application/collect.py::degraded_source` (её зовёт сам сбор).
-    Обёртка осталась ради тестов и порогов ЭТОГО модуля: `.env` и фикстуры подменяют
-    `COLLECT_MIN_RATIO`/`COLLECT_SANITY_MIN` здесь, и значения обязаны читаться в момент
-    вызова, а не сниматься при импорте."""
-    return degraded_source(by_src, prior_by_src, active,
-                           min_ratio=COLLECT_MIN_RATIO, sanity_min=COLLECT_SANITY_MIN)
-
-
-def _prior_source_counts(repo: VacancyRepository) -> Counter[str]:
-    """Прошлые объёмы по источникам ДЛЯ ГЕЙТА — до кросс-портального дедупа, потому что
-    сегодняшний by_src тоже считается до дедупа: сравнивать надо одноимённое с одноимённым.
-    Раньше здесь брались post-dedup счётчики файла, и порог получался мягче заявленного
-    (таланто собрал 40k, сохранено 30k -> просадка до 16k проходила как «> 50 % от 30k»).
-
-    Ключа в meta нет (кеш от версии без него) -> фолбэк на post-dedup счётчики самого кеша,
-    как было раньше. Они занижены на снятые дубли, поэтому порог мягче реального: первый
-    прогон после апдейта ложно НЕ блокирует, а правильную базу запишет по своим итогам.
-
-    Реализация — `application/collect.py::prior_source_counts`; обёртка оставлена как
-    совместимая точка входа (`repo.load()` даёт post-dedup фолбэк)."""
-    return prior_source_counts(repo.load())
 
 
 async def collect(force: bool = False) -> list[VacancyRecord]:
@@ -87,7 +51,7 @@ async def enrich(only_empty: bool = False) -> None:
     only_empty=True — добирать лишь вакансии без описания; иначе обновить все
     (нужно, чтобы получить HTML-форматирование для уже собранных).
     """
-    repo = JsonVacancyRepository()
+    repo = vacancy_repository()
     records = repo.load()
     if not records:
         log.warning('Кеш пуст — дозагружать нечего. Сначала: python hh.py collect --force')
@@ -111,7 +75,7 @@ async def enrich(only_empty: bool = False) -> None:
 def analyze(records: list[Any] | None = None) -> None:
     if records is None:
         log.info('Загрузка {}...', RAW_FILE)
-        records = JsonVacancyRepository().load()
+        records = vacancy_repository().load()
 
     log.info('Обработка {} вакансий...', len(records))
     vacs = [r.vacancy for r in records]

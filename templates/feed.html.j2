@@ -31,7 +31,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Лента вакансий</title>
-<link rel="stylesheet" href="feed.css?v={{ feed_js_version }}">
+<link rel="stylesheet" href="feed.css?v={{ feed_version }}">
+<!-- Версия сборки — один источник для всех браузерных артефактов. HTML-ссылки получают её
+     из Python, а ленивый feed-desc.js (`marks.js::loadDescriptions`) читает window.FEED_VERSION:
+     без ?v= после пересборки браузер отдавал старый lazy-файл, и модалка показывала
+     «Описание не собрано». Версия — время сборки, поэтому меняется каждым прогоном. -->
+<script>window.FEED_VERSION = {{ feed_version }};</script>
 {% include "theme-init.html.j2" %}
 </head>
 <body>
@@ -137,17 +142,19 @@
   {% if countries %}
   <!-- Страна/регион найма. Мультивыбор, как язык/роль: внутри выбранных — OR,
        с остальными фильтрами — AND. Пустое значение — «Не указано»: портал не назвал
-       страну (hh/ATS) или это удалёнка без ограничения («Anywhere»). -->
+       страну (hh/ATS) или это удалёнка без ограничения («Anywhere»).
+       Разметка — chip_grid: чекбокс ПЕРЕД label[for], иначе CSS-селекторы
+       `input:checked + .lang-label` и `:focus-visible + .lang-label` не срабатывают и
+       выбранная/сфокусированная страна визуально не отличается от остальных. -->
   <div class="filter-group" id="country-group">
     <span class="filter-label">Страна</span>
     <details class="multi-sel pick-sel" id="country-sel">
       <summary id="country-summary">все</summary>
       <div class="multi-sel-body lang-grid">
         <button type="button" class="sched-btn country-clear" id="country-clear">Снять все</button>
-        {% for country in countries %}
-        <label class="lang-label"><input type="checkbox" class="country-cb" value="{{ country }}">{{ country }}</label>
-        {% endfor %}
-        <label class="lang-label"><input type="checkbox" class="country-cb" value="">Не указано</label>
+        {{ chip_grid(countries, countries, 'country-cb', 'country-', 0) }}
+        <input type="checkbox" class="country-cb" id="country-unknown" value="">
+        <label class="lang-label" for="country-unknown">Не указано ({{ country_unknown }})</label>
       </div>
     </details>
   </div>
@@ -279,7 +286,7 @@
 
 <!-- Данные вынесены из HTML: feed-data.js (карточки) грузится отдельно,
      описания (feed-desc.js) — лениво при клике. HTML остаётся лёгким каркасом. -->
-<script src="feed-data.js?v={{ feed_js_version }}"></script>
-<script src="feed.js?v={{ feed_js_version }}"></script>
+<script src="feed-data.js?v={{ feed_version }}"></script>
+<script src="feed.js?v={{ feed_version }}"></script>
 </body>
 </html>

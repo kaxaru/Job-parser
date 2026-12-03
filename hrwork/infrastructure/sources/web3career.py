@@ -119,6 +119,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
     desc = str(it.get("description") or "")
     tags = " ".join(str(t) for t in (it.get("tags") or []))
     when = ts_to_iso(it.get("date_epoch"))
+    detect_text = f"{name} {tags} {desc}"
     vac = build_vacancy(
         vid=f"web3_{it.get('id')}",              # неймспейс — не сталкивается с id других порталов
         name=name,
@@ -131,7 +132,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
         # приходит полем. Честнее None: отбор под отклик и так смотрит на тайтл.
         experience=None,
         schedule=Schedule.REMOTE if it.get("is_remote") else Schedule.OFFICE,
-        detect_text=f"{name} {tags} {desc}",
+        detect_text=detect_text,
         employer=str(it.get("company") or ""),
         created_at=when,
         published_at=when,
@@ -141,6 +142,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
     )
     return VacancyRecord(vacancy=vac, url=str(it.get("apply_url") or ""),
                          description_html=desc, requirement=desc[:SNIPPET_MAX],
+                         detect_text=detect_text,
                          sig=_sig(it), enriched=bool(desc), enriched_at=None)
 
 

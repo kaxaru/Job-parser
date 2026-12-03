@@ -28,15 +28,15 @@ from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlparse
 
-from hrwork.application.apply import browser, cover, selectors
+from hrwork.application.apply import account_session, browser, cover, selectors
 from hrwork.application.apply.candidates import OutOfScope, employer_blocked, out_of_scope
 from hrwork.application.apply.chat import chat_answer
 from hrwork.application.apply.forms import form_fill, form_read
 from hrwork.application.apply.forms.form_status import FormSweepStatus
 from hrwork.application.apply.outcome import SETTLED_MARKS, ApplyChannel
-from hrwork.application.apply.runtime import lock
+from hrwork.application.apply.runtime import lock, quota
 from hrwork.application.apply.runtime.store import store
-from hrwork.config import FORMS_ENABLED, body, log
+from hrwork.config import FORMS_ENABLED, HH_APPLY_ROLLING_CAP, body, log
 
 # Селекторы отклика (submit/поле письма/маркер успеха) и бюджет подтверждения — ОДИН источник
 # на оба боевых пути, см. `selectors.py`. Здесь остаётся только тогл, специфичный для анкеты.
@@ -338,6 +338,12 @@ def sweep(only: str = "", headless: bool = True, refresh: bool = False) -> dict[
             log.error("Нет подтверждённой сессии HH ({}) — сначала: hh.py autoclick --login",
                       state.value)
             return {"queue": len(queue), "swept": 0, "cached": len(cached)}
+        # Чужая личность в сессии — это «нет сессии» для ЛЮБОГО действия от имени аккаунта
+        # (RFC-004). `verify_session` уже объяснил причину; здесь только останавливаем свип,
+        # не открывая ни одной формы и не трогая кеш.
+        if not account_session.verify_session():
+            log.error("Личность сессии HH не совпала — свип форм ОСТАНОВЛЕН (причина выше)")
+            return {"queue": len(queue), "swept": 0, "cached": len(cached)}
         for i, (vid, rec) in enumerate(todo.items(), 1):
             url = rec.get("url", "")
             fields, status = [], FormSweepStatus.OK
@@ -345,7 +351,15 @@ def sweep(only: str = "", headless: bool = True, refresh: bool = False) -> dict[
                 status = FormSweepStatus.ERROR
             else:
                 try:
-                    browser._goto(page, url)
+                    if not browser._goto(page, url):
+                        # P1.6: False — запрошенный документ НЕ открыт (после упавшего goto в
+                        # DOM осталась ПРЕДЫДУЩАЯ страница HH). Извлекать поля с неё нельзя:
+                        # запишем чужую анкету под этим id, и `--dry` покажет не ту форму.
+                        # Не кешируем и ERROR: этот статус считается мёртвым, а `--clean`
+                        # снял бы живую анкету с очереди. Останавливаем свип до выяснения.
+                        log.error("Свип ОСТАНОВЛЕН на {}: страница {} не открылась (документ не "
+                                  "подтверждён) — кеш не тронут", vid, url)
+                        break
                     # ОБЯЗАТЕЛЬНО до извлечения: на странице капчи полей нет, и свип записал бы
                     # ЖИВУЮ анкету как EMPTY -> `--clean` вычистил бы по этому признаку всю
                     # очередь. Один неудачный момент стоил бы всего бэклога.
@@ -437,7 +451,19 @@ def run(dry: bool = False, only: str = "", headless: bool = False,
             log.error("Нет подтверждённой сессии HH ({}) — сначала: hh.py autoclick --login",
                       state.value)
             return {"forms": len(queue), "submitted": 0}
+        # Чужая личность в сессии = «нет сессии»: откликаться от неё нельзя (RFC-004,
+        # worker.py). `verify_session` уже записал причину в лог; ни навигации, ни записи
+        # форм/журнала после этой проверки не будет.
+        if not account_session.verify_session():
+            log.error("Личность сессии HH не совпала — дренаж форм ОСТАНОВЛЕН (причина выше)")
+            return {"forms": len(queue), "submitted": 0}
         cap = store.daily_cap()
+        # Второй потолок HH — скользящие 24ч. Дневная квота его НЕ видит (23.09.2026: счётчик
+        # показывал 189 свободных из 200, а HH уже не подтверждал ни один отклик). Считаем по
+        # журналу, как `autoclick._drain_pending`; `--dry` ничего не шлёт — окно его не
+        # останавливает. Дальше уменьшаем остаток на каждый подтверждённый отклик.
+        rolling_room = 0 if dry else max(
+            0, HH_APPLY_ROLLING_CAP - quota.applied_in_window(store.applied_log()))
         for vid, rec in queue.items():
             # Суточная квота ПРОВЕРЯЕТСЯ, а не только инкрементится. Дренаж — такой же
             # реальный отклик, как крон-путь, и до 08.08.2026 единственным ограничителем был
@@ -447,6 +473,13 @@ def run(dry: bool = False, only: str = "", headless: bool = False,
             if not dry and (used := store.applied_today()) >= cap:
                 log.warning("Дневной лимит откликов исчерпан: {}/{} — дренаж форм ОСТАНОВЛЕН, "
                             "очередь остаётся до завтра", used, cap)
+                break
+            if not dry and rolling_room <= 0:
+                # Окно общее с крон-путём: он мог съесть его целиком, пока очередь копилась.
+                log.warning("Скользящее окно {}ч исчерпано: откликов {} (потолок HH ~{}) — "
+                            "дренаж форм ОСТАНОВЛЕН, очередь остаётся до просадки окна",
+                            quota.ROLLING_WINDOW_H,
+                            HH_APPLY_ROLLING_CAP - rolling_room, HH_APPLY_ROLLING_CAP)
                 break
             if not dry and limit and submitted >= limit:
                 log.info("Лимит отправки достигнут: {} за запуск", limit)
@@ -496,6 +529,7 @@ def run(dry: bool = False, only: str = "", headless: bool = False,
                                      employer=_vacancy_ctx(vid)[0], via=ApplyChannel.CRON,
                                      ab=None, drop_form=True)
                 submitted += 1
+                rolling_room -= 1                          # следующий submit — только если окно пустит
                 time.sleep(random.uniform(*FORM_PAUSE))    # см. FORM_PAUSE: темп важнее скорости
     log.info("Форм-очередь: {} обработано, {} откликов отправлено", len(queue), submitted)
     return {"forms": len(queue), "submitted": submitted}

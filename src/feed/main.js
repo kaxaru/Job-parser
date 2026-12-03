@@ -10,7 +10,7 @@ import {
 import {
   APPLY_LABELS, abCompare, abText, appliedInRange, cardPaint, citiesForSource, collectNotice, convert,
   countActiveFilters, crmStats,
-  effectiveApplied, effectiveChat, effectiveStatus, esc, fmtK, isPersonalChat, journalById,
+  effectiveApplied, effectiveChat, effectiveStatus, esc, fmtK, isHideAppliedOn, isPersonalChat, journalById,
   pickSummary, pulseLine, syntheticCard, waitingByAccount,
 } from './model.js';
 import { createStore } from './store.js';
@@ -22,6 +22,12 @@ import {
 const V_MAP = Object.fromEntries(VACANCIES.map(v => [v.id, v]));
 
 const CUR_DEFAULT = 'RUB';   /* дефолтный набор валют показа — одна валюта; см. блок «Валюты» ниже */
+
+/* Группы-СЕЛЕКТЫ (Формат, Портал): id элемента, ключ состояния, дефолт. ОДИН список на
+   восстановление после reload (`syncRestoredSelects`), обработчик change и сброс фильтров:
+   отдельные таблицы уже разъезжались — новое поле не синхронизировалось после reload (P2.20).
+   От пилюль отличается способом подсветки: там класс `active`, здесь — значение элемента. */
+const SELECT_GROUPS = [['sched-sel', 'schedule', 'all'], ['source-sel', 'source', 'all']];
 
 const store = createStore({
   vacancies: VACANCIES,
@@ -59,7 +65,7 @@ const store = createStore({
    бывает и ПОСЛЕ выполнения скрипта, поэтому синхронизируем ещё на pageshow/load и
    следующим тиком. */
 function syncRestoredSelects() {
-  for (const [id, key] of [['source-sel', 'source'], ['sched-sel', 'schedule']]) {
+  for (const [id, key] of SELECT_GROUPS) {
     const sel = document.getElementById(id);
     if (sel && sel.value !== store.get()[key]) store.update({ [key]: sel.value });
   }
@@ -88,12 +94,17 @@ function persist() {
 function setStatus(id, st, card) {
   const marks = { ...store.get().marks };
   if (st) marks[id] = st; else delete marks[id];
-  store.update({ marks }, false);     /* без полного ре-рендера — карточку красим точечно */
+  /* Под «Скрыть откликнутые» ручная метка меняет СОСТАВ выдачи: карточка обязана исчезнуть
+     (или вернуться), а счётчик — совпасть. Обычно полный ре-рендер 10k карточек не нужен и
+     остаётся точечная покраска (P2.4). Условие — то же, что у filterVacancies. */
+  const rerender = isHideAppliedOn(store.get());
+  store.update({ marks }, rerender);
   /* Кнопку и тон считает то же правило, что и рендер (model.js::cardPaint): CRM-статус важнее
      ручной отметки, поэтому «✓» по вакансии с отказом работодателя НЕ подсвечивает кнопку —
      иначе она возвращалась к CRM-статусу на ближайшем тике оверлея, и клик «не срабатывал».
-     Тон рамки при этом переживает ручной тоггл: жёлтое бот-интервью не зеленеет от «✓ Отклик». */
-  if (card) {
+     Тон рамки при этом переживает ручной тоггл: жёлтое бот-интервью не зеленеет от «✓ Отклик».
+     При rerender карточка уже перерисована списком — точечная покраска была бы лишней. */
+  if (card && !rerender) {
     const { status, tone } = cardPaint(V_MAP[id], st);
     applyCardStatus(card, status, tone);
   }
@@ -206,9 +217,14 @@ if (countryClear) countryClear.addEventListener('click', () => {
    которых нет у нового портала, снимаем — иначе фильтр молча даёт ноль. */
 const countryGroup = document.getElementById('country-group');
 const countryBoxes = [...document.querySelectorAll('.country-cb')];
-const countryBoxByValue = new Map(countryBoxes.map(cb => [cb.value, cb]));
+/* Подпись пилюли — СЛЕДУЮЩИЙ за чекбоксом `.lang-label` (chip_grid): чекбокс вынесен из
+   <label>, иначе `input:checked + .lang-label` не подсвечивает выбор. `closest('label')`
+   остаётся фолбэком для старой вложенной разметки. */
+const chipLabelEl = cb => (cb.nextElementSibling?.classList.contains('lang-label')
+  ? cb.nextElementSibling
+  : cb.closest('label'));
 const countryLabels = new Map(
-  countryBoxes.map(cb => [cb.value, cb.closest('label')]).filter(([, label]) => label));
+  countryBoxes.map(cb => [cb.value, chipLabelEl(cb)]).filter(([, label]) => label));
 let lastCountrySource = store.get().source;
 let syncingCountries = false;
 
@@ -229,27 +245,27 @@ function syncCountryOptions() {
        даже пункт «Не указано» здесь отфильтровал бы весь портал. */
     const visible = available.size > 0;
     countryGroup.hidden = !visible;
-    for (const [value, label] of countryLabels) {
-      label.hidden = !visible || (value === ''
-        ? !unknown
-        : !available.has(value));
+    /* Прячем ОБА узла: чекбокс больше не лежит внутри label, и один hidden на ярлыке
+       оставлял его в tab-порядке — фокус уходил в невидимую и недоступную страну. */
+    for (const cb of countryBoxes) {
+      const allowed = visible && (cb.value === '' ? unknown : available.has(cb.value));
+      cb.hidden = !allowed;
+      const label = countryLabels.get(cb.value);
+      if (label) label.hidden = !allowed;
     }
     const selected = store.get().countries;
     const next = new Set();
     for (const c of selected) {
       if (c === '' ? (visible && unknown) : (visible && available.has(c))) next.add(c);
     }
+    /* Браузер восстанавливает `checked` флажков после reload БЕЗ change-события: стор пуст,
+       а пилюли зажжены — подпись «все» рядом с выбранными странами (P3.1). Источник правды —
+       стор: приводим ВСЕ флажки к `next`, а не только снимаем исчезнувшие у нового портала.
+       `resetFilters` по-прежнему чистит стор и разметку вместе — сверка его не отменяет. */
+    for (const cb of countryBoxes) cb.checked = next.has(cb.value);
     const changed = next.size !== selected.size
       || [...next].some(c => !selected.has(c));
-    if (changed) {
-      for (const c of selected) {
-        if (!next.has(c)) {
-          const cb = countryBoxByValue.get(c);
-          if (cb) cb.checked = false;
-        }
-      }
-      store.update({ countries: next });
-    }
+    if (changed) store.update({ countries: next });
   } finally {
     syncingCountries = false;
   }
@@ -263,18 +279,30 @@ store.subscribe(s => {
 });
 syncCountryOptions();
 
-/* Подписи свёрнутых выпадашек «Язык»/«Роль» (24.09.2026: пилюли ушли в выпадающие списки).
-   Порядок — разметки; источник выбора — стор, поэтому подпись верна и после сброса фильтров. */
+/* Подписи свёрнутых выпадашек «Язык»/«Роль»/«Страна» (24.09.2026: пилюли ушли в выпадающие
+   списки). Порядок — разметки; источник выбора — стор, поэтому подпись верна и после сброса. */
 const PICK_SUMMARIES = [['lang-summary', '.lang-cb:not(.exp-cb):not(.emp-cb)', 'langs'],
                         ['role-summary', '.role-cb', 'roles'],
                         ['country-summary', '.country-cb', 'countries']];
 for (const [id, selector, key] of PICK_SUMMARIES) {
   const el = document.getElementById(id);
   if (!el) continue;
-  const order = [...document.querySelectorAll(selector)].map(cb => cb.value);
+  const boxes = [...document.querySelectorAll(selector)];
+  /* Подпись — ТЕКСТ ярлыка, а не сырой value: у страны пункт «Не указано» имеет value="",
+     и свёрнутая подпись получалась пустой (но с классом active) либо с висячей запятой
+     рядом со страной (P2.2, 03.12.2026). У языка/роли подпись совпадает с кодом, поэтому
+     их подпись не меняется. */
+  const labels = new Map(boxes.map(cb => [cb.value, chipLabelEl(cb)?.textContent.trim()
+    || (cb.value === '' ? 'Не указано' : cb.value)]));
+  const order = boxes.map(cb => labels.get(cb.value));
   let last = '';
-  store.subscribe(s => {
-    const text = pickSummary(s[key], order);
+  store.subscribe(() => {
+    /* pickSummary фильтрует order по выбранным значениям; переводим выбор в подписи,
+       чтобы пустая страна не давала пустую строку/лишнюю запятую. Состояние берём из
+       store.get(), а не из аргумента подписки: syncCountryOptions может вызвать ВЛОЖЕННЫЙ
+       update (снял страну чужого портала), и внешний вызов принёс бы уже устаревший набор. */
+    const selected = new Set([...store.get()[key]].map(v => labels.get(v) ?? v));
+    const text = pickSummary(selected, order);
     if (text !== last) { last = text; el.textContent = text; el.classList.toggle('active', text !== 'все'); }
   });
 }
@@ -380,12 +408,6 @@ function activate(btn) {
    resetFilters против store), а два селектора из пяти брались без null-guard: удаление кнопки
    из разметки роняло сброс TypeError-ом (аудит 2026-09-22, §5). */
 const UI_DEFAULTS = [['data-sort', 'none', 'sort'], ['data-status', 'all', 'status']];
-/* Группы-СЕЛЕКТЫ (Формат, Портал): тот же контракт, что у пилюль — id элемента, ключ состояния,
-   дефолт. Отдельный список, потому что пилюли зажигаются классом `active`, а селект — значением
-   элемента; роль и та, и другая одна: ОДИН список дефолтов на разметку и сброс. «Портал» был
-   рядом пилюль до 24.09.2026 (решение владельца, по образцу «Формата» 23.09). */
-const SELECT_GROUPS = [['sched-sel', 'schedule', 'all'], ['source-sel', 'source', 'all']];
-
 /* Сброс группы к дефолту: зажечь дефолтную пилюлю, а если её нет в разметке — просто снять
    активность со всей группы (единый null-guard вместо падения). */
 function resetPills(attr, value) {
@@ -461,6 +483,26 @@ store.subscribe(s => {
   if (s.source !== lastCitySource) syncCityOptions();
 });
 syncCityOptions();
+
+/* Браузер восстанавливает не только `<select>`, но и `checked` флажков стран и текст города —
+   тоже без change/input. Стор — источник правды: без сверки на экране стояли зажжённые
+   пилюли при подписи «все», а поле города показывало город, не участвующий в фильтре (P3.1).
+   Восстановление бывает ПОСЛЕ выполнения скрипта, поэтому зовём на тех же событиях, что и
+   селекты, и следующим тиком. Сверка идёт только стор -> DOM: `resetFilters` чистит и стор,
+   и разметку, поэтому сброс не воскрешается. */
+function syncRestoredFilters() {
+  syncRestoredSelects();
+  const { countries, city } = store.get();
+  for (const cb of countryBoxes) {
+    const checked = countries.has(cb.value);
+    if (cb.checked !== checked) cb.checked = checked;
+  }
+  if (cityInput && cityInput.value !== city) cityInput.value = city;
+}
+syncRestoredFilters();
+window.addEventListener('pageshow', syncRestoredFilters);
+window.addEventListener('load', syncRestoredFilters);
+setTimeout(syncRestoredFilters, 0);
 
 /* Город: выбор из datalist даёт ТОЧНОЕ имя (cityExact), свободный ввод — поиск по подстроке
    («сан» -> Санкт-Петербург). Дебаунс как у поиска: ре-фильтр идёт по всей выдаче. */

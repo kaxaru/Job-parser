@@ -109,8 +109,8 @@ INFO туда попадали вопрос рекрутера, отправля
   выше — WARNING.
 - `SMARTRECRUITERS_PAGE_SIZE = 100` — максимум страницы API; `SMARTRECRUITERS_MAX_PAGES = 100`
   — страховка от бесконечного offset (10 000 вакансий); `SMARTRECRUITERS_ENRICH_MAX = 300`
-  — карточек с описанием за прогон; `SMARTRECRUITERS_DETAIL_BATCH = 8`,
-  `SMARTRECRUITERS_ENRICH_SECONDS = 60` — размер пачки и потолок фазы описаний;
+  — карточек с описанием за прогон; `SMARTRECRUITERS_ENRICH_SECONDS = 60` — общий потолок
+  фазы описаний на все борды;
   `SMARTRECRUITERS_DETAIL_CONCURRENCY = 6`, `SMARTRECRUITERS_DETAIL_MAX_TIME = 10`
   — одновременные запросы деталей и их таймаут
   (общий `ATS_MAX_TIME = 120` — для списка борда, не для одной карточки). Упор в
@@ -162,7 +162,9 @@ INFO туда попадали вопрос рекрутера, отправля
   · `HH_ENRICH_STOP_AFTER_EMPTY = 50` — предохранитель enrich: после 50 карточек подряд
   без описания прогон прекращает дозагрузку и пишет ERROR (0 отключает). Без него протухшая
   сессия стоила 45 минут: 20k карточек × 5 ретраев, а кеш сохранялся без описаний.
-- `HIRIFY_PAGE_CONCURRENCY = 10` · `HIRIFY_ENRICH_CONCURRENCY = 8` · `HIRIFY_PER_PAGE = 100`.
+- `HIRIFY_PAGE_CONCURRENCY = 10` · `HIRIFY_ENRICH_CONCURRENCY = 8` · `HIRIFY_PER_PAGE = 100`
+  (ЗАПРОШЕННЫЙ размер; живой API отдаёт ~15/page) · `HIRIFY_MAX_PAGES = 2500` — страховка
+  от бесконечного обхода.
   С 29.11.2026 анонимный API hirify ограничен **300 запросами / ~14 ч**; при 429 адаптер
   останавливается сразу и сохраняет частичный список (`RateLimited` в `net/http.py`),
   а полный срез требует официального API Hirify Plus с ключом.
@@ -283,12 +285,14 @@ fast на своих ошибках» относится к НАШИМ конс�
   (`["Backend", "Разработчик", "GenAI"]`). **Ключа нет -> `None`, роли не ограничены** — так
   живёт основной профиль; сужает отбор второго аккаунта hh.ru (RFC-004). Пустой список —
   не откликаться никуда. Ярлык разбирается строго (`candidates.py::APPLY_ROLE_SET`):
-  опечатка валит импорт, а не выключает роль молча
+  опечатка валит импорт, а не выключает роль молча. **Строка вместо списка -> `None` и
+  WARNING**, а не пустой список: иначе опечатка молча отсекала бы весь пул.
 - `APPLY_DEVELOPER_TITLE_WORDS` <- `developer_title_words` — слова (формат blacklists, `*` в
   конце), одно из которых обязано стоять в тайтле вакансии с ролью «Разработчик». Эта роль —
   фолбэк детектора: тайтл роль не назвал, язык нашёлся в описании. Ключа нет -> проверки нет
   (основной профиль). Превью второго аккаунта 15.09.2026: без ключа 8 из 12 вакансий пула были
-  такими — «Инженер-разработчик Linux в сетевой ОС», «Marketing Analytics»
+  такими — «Инженер-разработчик Linux в сетевой ОС», «Marketing Analytics». **Строка вместо
+  списка -> `None` и WARNING**: пустой список слов дал бы `(?!)` и отсёк бы всех «Разработчиков».
 
 **Что `exp_ids` НЕ делает** (правка 08.08.2026): прежняя формулировка «менять нельзя —
 поедет процент совпадения в ленте» неверна. Лента опыт из профиля не читала никогда
@@ -310,6 +314,12 @@ fast на своих ошибках» относится к НАШИМ конс�
 `"office_cities": []` выключает тир 3 целиком — тот же контракт, что у пустой строки
 в `blacklists`. Пустой набор безопасен: `techs & set()` и `city in set()` всегда ложны.
 Чужой тип (строка вместо списка) -> предупреждение в лог и дефолт.
+
+Для `core`, `core_wide`, `exp_ids` и `stack_tiers` действует строгий список строк
+(`config.py::_profile_string_list`): нестроковый элемент — забытая кавычка, поэтому он даёт
+WARNING и дефолт, а не молчаливую строку. Для `apply_roles`/`developer_title_words` чужой тип
+даёт `None` («ограничения нет»), а не пустой allowlist; явный `[]` по-прежнему значит
+«ничего нельзя».
 
 **Задокументированный компромисс**: лента знает только тир 1 (`core`) и покажет «не матч»
 вакансиям тиров 2–3, на которые крон реально откликнется.
@@ -456,7 +466,7 @@ LLM черновит ответ на поле анкеты **только из �
 `WEWORKREMOTELY_CONCURRENCY`, `WEWORKREMOTELY_MAX_TIME`, `GREENHOUSE_BOARDS`, `ASHBY_BOARDS`,
 `LEVER_BOARDS`, `SMARTRECRUITERS_BOARDS`, `SMARTRECRUITERS_PAGE_SIZE`,
 `SMARTRECRUITERS_MAX_PAGES`, `SMARTRECRUITERS_ENRICH_MAX`,
-`SMARTRECRUITERS_DETAIL_BATCH`, `SMARTRECRUITERS_ENRICH_SECONDS`,
+`SMARTRECRUITERS_ENRICH_SECONDS`,
 `SMARTRECRUITERS_DETAIL_CONCURRENCY`, `SMARTRECRUITERS_DETAIL_MAX_TIME`.
 
 **Поведение:** `DESC_CACHE_MAX_AGE_DAYS`, `COLLECT_MIN_RATIO`, `COLLECT_SANITY_MIN`,

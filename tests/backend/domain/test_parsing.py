@@ -1,6 +1,7 @@
 """Тесты разбора сырых данных HH в модель Vacancy (чистая логика, без сети)."""
 import pytest
 
+from hrwork.domain.employment import Employment
 from hrwork.domain.experience import Experience
 from hrwork.domain.models import Vacancy
 from hrwork.domain.parsing import (
@@ -12,6 +13,7 @@ from hrwork.domain.parsing import (
 )
 from hrwork.domain.role import Role
 from hrwork.domain.schedule import Schedule
+from hrwork.domain.source import SOURCE_NAMES
 
 RAW = {
     "id": "123",
@@ -246,6 +248,29 @@ def test_parse_vacancy_basic():
     assert v.techs == ["Python", "Docker"]
 
 
+def test_parse_vacancy_prefers_persisted_detect_text():
+    # P2.8: `_dt` — ПОЛНЫЙ текст, по которому шла детекция на сборе. Сниппет его не
+    # воспроизводит, а просроченные кеши `_techs`/`_emp` не должны перебить `_dt`.
+    raw = {**RAW,
+           "name": "Специалист",
+           "snippet": {"requirement": "работа с документами", "responsibility": ""},
+           "_dt": "Python. Оформление: самозанятость",
+           "_techs": ["Go"], "_emp": ["labor_code"],
+           "_dv": "устаревшая", "_ev": "устаревшая"}
+    v = parse_vacancy(raw)
+    assert v.techs == ["Python"]
+    assert v.role is Role.DEVELOPER
+    assert v.employment == (Employment.SELF_EMPLOYED,)
+
+
+def test_parse_vacancy_without_detect_text_uses_snippet_fallback():
+    # Старый кеш без `_dt` читается прежним правилом: тайтл + requirement + responsibility.
+    raw = {**RAW, "name": "Специалист",
+           "snippet": {"requirement": "Python", "responsibility": "Docker"}}
+    v = parse_vacancy(raw)
+    assert v.techs == ["Python", "Docker"]
+
+
 def test_parse_vacancy_city_fallback_to_area():
     assert parse_vacancy(RAW).city == "Москва"   # нет _city -> area.name
 
@@ -266,6 +291,26 @@ def test_parse_vacancy_source_default_hh():
 
 def test_parse_vacancy_source_from_underscore_key():
     assert parse_vacancy({**RAW, "_source": "hirify"}).source == "hirify"
+
+
+@pytest.mark.parametrize("source", SOURCE_NAMES)
+def test_parse_vacancy_roundtrips_every_configured_source(source):
+    assert parse_vacancy({**RAW, "_source": source}).source == source
+
+
+# Persisted `_source` парсится на границе ACL (P2.15), но набор порталов ОТКРЫТ:
+# незнакомая СТРОКА (старый кеш, кастомный config.SOURCES, опечатка) сохраняется как есть —
+# иначе `collect.py` не свёл бы записи с `SOURCES` по имени. Битое значение (не строка)
+# -> служебное `unknown`: запись остаётся читаемой и не выдаётся за HH.
+@pytest.mark.parametrize("raw_source,expected", [
+    ("", "hh"),                  # поле _source появилось позже кеша HH -> исторический дефолт
+    ("linkedin", "linkedin"),    # портал вне текущего config.SOURCES: имя не теряем
+    ("hirifyy", "hirifyy"),      # опечатка видна отдельным бакетом, а не как HH
+    ("HH", "HH"),                # имена регистрозависимы
+    ({"portal": "hh"}, "unknown"),   # битый JSON вместо строки не роняет загрузку кеша
+])
+def test_parse_vacancy_soft_parses_persisted_source(raw_source, expected):
+    assert parse_vacancy({**RAW, "_source": raw_source}).source == expected
 
 
 # ── Детектор ролей: английские инженерные тайтлы (01.08.2026) ───────────────────────────

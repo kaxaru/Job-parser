@@ -10,6 +10,7 @@ import html
 import json
 import shutil
 import subprocess
+import time
 from html.parser import HTMLParser
 from typing import Any
 
@@ -213,6 +214,13 @@ def _last_hr_replies() -> dict[str, str]:
 
 
 def build_feed() -> None:
+    # Версия сборки — ОДИН источник для всех браузерных артефактов. Раньше ?v= брался из
+    # mtime feed.js: при отсутствии esbuild бандл не пересобирался, версия не менялась, и
+    # после пересборки браузер отдавал старый ленивый feed-desc.js — модалка показывала
+    # «Описание не собрано». Время сборки меняется КАЖДЫМ прогоном, поэтому новый срез не
+    # может остаться за старым кэшем; дублировать версию в JS нельзя — она уезжает в HTML
+    # (feed.css/feed-data.js/feed.js) и в window.FEED_VERSION для marks.js::loadDescriptions.
+    feed_version = int(time.time())
     vacancies = vacancy_repository().load()      # list[VacancyRecord]
     statuses = store.statuses()                  # {vacancyId: employerState} из chat_data
     forms = store.forms()                        # вакансии-опросники (нужна форма)
@@ -279,6 +287,21 @@ def build_feed() -> None:
 
     cities  = sorted({r["city"] for r in records if r["city"]})
     countries = sorted({country for r in records for country in r["countries"]})
+    # R2 (docs/spec-feed-filters.md): покрытие стран — сигнал ОПЕРАТОРУ, а не только фильтр.
+    # Пустые `countries` — штатное «Не указано» (hh/ATS, удалёнка без ограничения), но их
+    # доля показывает, работает ли ACL источника: массовый ноль после пересбора значит, что
+    # страну перестали отдавать, и это видно в эксплуатации (лог + число в чипе), а не только
+    # глазами по выдаче. Считаем по ФАКТИЧЕСКИМ карточкам, без второго прохода по вакансиям.
+    unknown_by_source: dict[str, int] = {}
+    for r in records:
+        if not r["countries"]:
+            unknown_by_source[r["source"]] = unknown_by_source.get(r["source"], 0) + 1
+    n_country_unknown = sum(unknown_by_source.values())
+    by_source = ", ".join(f"{src}: {n}" for src, n in sorted(unknown_by_source.items()))
+    log.info("Страны найма: {} из {} карточек без страны ({}%){}",
+             n_country_unknown, len(records),
+             n_country_unknown * 100 // len(records) if records else 0,
+             f" — {by_source}" if by_source else "")
     langs   = sorted(LANG_KEYS)
     sal_max = _salary_slider_max(mids_rub)
     # Роли-чипы: только IT-роли, что реально встретились, в порядке ROLE_PATTERNS.
@@ -417,14 +440,11 @@ def build_feed() -> None:
     # из выдачи вакансии); формат совпадает с живым пересчётом refreshFormsChip (main.js)
     n_alive = sum(1 for r in records if r["needs_form"] and not r["form_dead"])
     n_dead = sum(1 for r in records if r["needs_form"] and r["form_dead"])
-    # Версия бандла в URL: браузер кэширует feed.js по Last-Modified, и после правки JS
-    # в открытой вкладке оставался старый код даже при перезагрузке. mtime меняется каждым
-    # esbuild-прогоном, ?v= гарантирует загрузку нового файла без ручной чистки кэша.
-    feed_js_version = int(feed_js.stat().st_mtime) if feed_js.exists() else 0
     html = env.get_template("feed.html.j2").render(
         cities=cities,
         countries=countries,
-        feed_js_version=feed_js_version,
+        country_unknown=n_country_unknown,
+        feed_version=feed_version,
         langs=langs,
         roles=roles,
         nonit=nonit,

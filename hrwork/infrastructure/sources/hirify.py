@@ -14,6 +14,7 @@ from typing import Any
 from hrwork.config import (
     HIRIFY_ENRICH_CONCURRENCY,
     HIRIFY_ENRICH_MAX,
+    HIRIFY_MAX_PAGES,
     HIRIFY_PAGE_CONCURRENCY,
     HIRIFY_PARAMS,
     HIRIFY_PER_PAGE,
@@ -42,8 +43,8 @@ from .hh import BROWSER_UA
 @dataclass(frozen=True)
 class HirifyCfg:
     api_url: str = "https://api.hirify.me/api/vacancies"
-    max_pages: int = 2000                          # страховка от кривого last_page (~1200 стр.)
-    per_page: int = HIRIFY_PER_PAGE                 # 20 у портала по умолчанию; 100 -> меньше запросов
+    max_pages: int = HIRIFY_MAX_PAGES              # страховка от кривого last_page (env)
+    per_page: int = HIRIFY_PER_PAGE                 # ЗАПРОШЕННЫЙ размер; фактический — из ответа
     # Политика ретраев транспорта — единственный источник значения (net/http.py). У hirify
     # четыре попытки и потолок паузы 10 с: публичный JSON-API легче HH, но прогон длинный.
     retry: RetryPolicy = RETRY_PATIENT
@@ -52,15 +53,43 @@ class HirifyCfg:
     enrich_max: int = HIRIFY_ENRICH_MAX            # порог полного enrich vs tldr-заглушка (env)
     # Доля списка, которую можно недобрать молча (сверку делает base.check_list_complete).
     # ПОРОГ 2 % выбран так:
-    #   * одна страница hirify — 100 записей из ~18 000, то есть 0.55 %. Ронять весь прогон
-    #     из-за одного транзиентного сбоя нельзя: записи вернутся следующим сбором, а их
-    #     описания уложатся в дневной бюджет `HIRIFY_ENRICH_MAX = 600` (2 % от 18k = ~360);
-    #   * выше 2 % усечённый срез стоит дороже пропуска прогона: восстановление описаний
-    #     растянется на несколько дней бюджета, а кеш уже затёрт.
+    #   * одна страница hirify — ~15 записей из ~35 580 (0.04 %): транзиентный сбой одного
+    #     запроса не повод терять весь прогон, записи вернутся следующим сбором;
+    #   * 2 % — это ~711 записей (~47 страниц), уже больше дневного HIRIFY_ENRICH_MAX=600:
+    #     усечённый срез затирает кеш, а описания не восстановить за один прогон. Поэтому
+    #     выше порога сбор пропускается целиком, а не сохраняется частичным.
     list_loss_max_ratio: float = 0.02
 
 
 CFG = HirifyCfg()
+
+
+def _list_geometry(first: dict[str, Any]) -> tuple[int, int, int]:
+    """Реальная геометрия выдачи из ответа: (записей на страницу, total, страниц).
+
+    Поля Laravel-пагинатора (`per_page`/`total`/`last_page`) приходят на верхнем уровне,
+    но `per_page` — это ЗАПРОШЕННЫЙ размер, а не фактический. Живой лог 03.12.2026:
+    `per_page=100`, `last_page=2000`, `total=35580`, а в странице ~15 записей — портал
+    игнорирует запрошенный размер. Верим измерению: если первая страница полна
+    (`total > len(data)`), её длина и есть размер страницы.
+
+    `last_page` сверяется с `ceil(total / page_size)`, и обходится БОЛЬШЕЕ: объявленный
+    `last_page=2000` при 15 на страницу покрывает лишь 30 000 из 35 580 записей, и брать
+    его на веру — молча потерять хвост в ~5 500 вакансий.
+    """
+    data = first.get("data") or []
+    got = len(data)
+    total = int(first.get("total") or got)
+    declared_pages = int(first.get("last_page") or 0)
+    page_size = (got if got and total > got
+                 else got or int(first.get("per_page") or 0) or 1)
+    pages = -(-total // page_size) if total else 1      # ceil(total / page_size)
+    pages = max(pages, declared_pages, 1)
+    if declared_pages and declared_pages < pages:
+        log.warning("hirify: last_page={} занижен — total={} при {} записях на страницу даёт "
+                    "{} страниц; обхожу {}, иначе хвост потеряется",
+                    declared_pages, total, page_size, pages, pages)
+    return page_size, total, pages
 
 
 def _usd_mid(s: dict[str, Any] | None) -> float | None:
@@ -151,6 +180,7 @@ def _normalize(it: dict[str, Any], full: dict[str, Any] | None = None, *,
         enriched = bool(full_text)
         at = storage.now_iso() if enriched else None    # реальная дозагрузка -> метка времени
     name = it.get("title", "")
+    detect_text = name + " " + snippet
     vac = build_vacancy(
         vid=_cache_key(it),                     # неймспейс — не сталкивается с числовыми id HH
         name=name,
@@ -159,7 +189,7 @@ def _normalize(it: dict[str, Any], full: dict[str, Any] | None = None, *,
         salary=salary,
         experience=Experience.from_hirify_grades(it.get("grades")),   # VO напрямую, без HH-кода
         schedule=Schedule.from_hirify_wf(it.get("work_format")),
-        detect_text=name + " " + snippet,
+        detect_text=detect_text,
         employer=_clean_company(it.get("company_title")),
         created_at=it.get("created_at"),
         published_at=it.get("created_at"),      # у hirify нет переоткрытия
@@ -169,6 +199,7 @@ def _normalize(it: dict[str, Any], full: dict[str, Any] | None = None, *,
     )
     return VacancyRecord(vacancy=vac, url=f"https://hirify.me/jobs/{it.get('slug', '')}",
                          description_html=desc_html, requirement=snippet,
+                         detect_text=detect_text,
                          sig=_sig(it), enriched=enriched, enriched_at=at)
 
 
@@ -223,7 +254,8 @@ class HirifySource(Source):
     async def collect(self) -> list[VacancyRecord]:
         self._rate_limited = False
         self.partial_error = None
-        # Этап 1: страница 1 -> last_page, дальше 2..N параллельно (HIRIFY_PAGE_CONCURRENCY).
+        # Этап 1: страница 1 -> реальная геометрия, дальше 2..N параллельно
+        # (HIRIFY_PAGE_CONCURRENCY).
         first = await self._get_page(1)
         if not first:
             if self.partial_error:
@@ -233,37 +265,51 @@ class HirifySource(Source):
                 log.warning("hirify: страница 1 пуста — источник недоступен")
             return []
         items: list[dict[str, Any]] = list(first.get("data") or [])
-        # пагинация Laravel: last_page/total на верхнем уровне ответа (meta нет)
-        last_page = min(int(first.get("last_page") or 1), CFG.max_pages)
-        total = int(first.get("total") or len(items))
-        per_page = int(first.get("per_page") or len(items) or 1)
-        log.info("hirify: total={} last_page={} — тяну список…", total, last_page)
+        # Пагинация Laravel: total/last_page на верхнем уровне (meta нет), но last_page
+        # врёт о размере страницы — геометрию выводим из ответа (_list_geometry).
+        per_page, total, pages_needed = _list_geometry(first)
+        pages = min(pages_needed, CFG.max_pages)
+        if pages_needed > CFG.max_pages:
+            # Усечение обхода не молчит — то же правило, что в himalayas::collect.
+            log.warning("hirify: обход УПЁРСЯ В ЛИМИТ {} страниц (total={}, {} записей на "
+                        "страницу -> {} страниц) — часть вакансий не собрана. "
+                        "Поднять: HIRIFY_MAX_PAGES",
+                        CFG.max_pages, total, per_page, pages_needed)
+        log.info("hirify: total={}, {} записей на страницу -> {} страниц — тяну список…",
+                 total, per_page, pages)
 
         sem = asyncio.Semaphore(CFG.page_conc)
         failed: list[int] = []                          # страницы, не отдавшиеся после всех ретраев
 
-        async def _page(p: int) -> list[dict[str, Any]]:
+        async def _page(p: int) -> list[dict[str, Any]] | None:
             async with sem:
                 d = await self._get_page(p)
-            if d is None:            # сбой транспорта — это НЕ «страница честно пустая»
+            if d is None:            # сбой транспорта/429 — это НЕ «страница честно пустая»
                 failed.append(p)
-                return []
+                return None
             data: list[dict[str, Any]] = d.get("data") or []
             return data
 
-        if last_page > 1:
-            pages = await asyncio.gather(*(_page(p) for p in range(2, last_page + 1)))
-            for chunk in pages:
+        done_pages = 1
+        if pages > 1:
+            chunks = await asyncio.gather(*(_page(p) for p in range(2, pages + 1)))
+            for chunk in chunks:
+                if chunk is None:
+                    continue
+                done_pages += 1
                 items.extend(chunk)
         log.info("hirify: список собран — {} вакансий", len(items))
         if self._rate_limited:
             # 429 — не транзиентный недобор: остальное просто не запрашиваем. Отдаём
             # частичный список с ошибкой на источнике; мягкий гейт сохранит остальное и
             # перенесёт прошлые записи hirify.
-            log.warning("hirify: 429 после {} страниц — срез частичный ({} вакансий), "
-                        "порог полноты не проверяем", len(items) // max(per_page, 1), len(items))
+            log.warning("hirify: 429 на {} из {} страниц — срез частичный: {} из {} вакансий; "
+                        "порог полноты не проверяем", done_pages, pages, len(items), total)
         else:
-            check_list_complete(len(items), total=total, per_page=per_page, failed=failed,
+            # Обход мог упереться в CFG.max_pages: сверяем полноту с тем срезом, который
+            # реально собирались взять, иначе лимит читается как «выдача сдвинулась».
+            covered = min(total, pages * per_page)
+            check_list_complete(len(items), total=covered, per_page=per_page, failed=failed,
                                 source="hirify", max_lost_ratio=CFG.list_loss_max_ratio)
 
         # Этап 2: инкрементальный enrich. Описания из прошлого сбора берём из кеша (сеть не трогаем),

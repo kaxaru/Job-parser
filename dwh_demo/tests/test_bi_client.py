@@ -195,6 +195,75 @@ def test_upsert_dashboard_archives_existing_cards():
     assert archived == ["/api/card/11", "/api/card/12"]        # старые карточки заархивированы
 
 
+def test_dashboard_detail_error_names_status_and_body():
+    # P2.34: GET detail не проверял статус, и тело 4xx/5xx (СТРОКА) уезжало в
+    # `(full or {}).get(...)` -> AttributeError вместо имени дашборда и ответа Metabase.
+    c = make_client()
+    c.token = "t"
+
+    def fake(method, path, data=None):
+        if (method, path) == ("GET", "/api/dashboard"):
+            return 200, [{"id": 7, "name": "Demo"}]
+        return 404, "dashboard not found"
+
+    c._api = fake
+    with pytest.raises(RuntimeError, match=r"dashboard 'Demo' detail failed: 404 dashboard not found"):
+        c.upsert_dashboard("Demo")
+
+
+def test_dashboard_detail_unexpected_shape_names_the_title():
+    """200 с телом-строкой — тот же класс дефекта: разбирать `dashcards` не из чего."""
+    c = make_client()
+    c.token = "t"
+
+    def fake(method, path, data=None):
+        if (method, path) == ("GET", "/api/dashboard"):
+            return 200, [{"id": 7, "name": "Demo"}]
+        return 200, "not a dashboard"
+
+    c._api = fake
+    with pytest.raises(RuntimeError, match=r"dashboard 'Demo' detail: неожиданный формат ответа"):
+        c.upsert_dashboard("Demo")
+
+
+def test_dashboard_archive_error_names_the_card_and_status():
+    # P2.34: PUT архивации игнорировал статус — прогон считался успешным, а старые
+    # карточки оставались на дашборде (дубли при повторном provisioning).
+    c = make_client()
+    c.token = "t"
+
+    def fake(method, path, data=None):
+        if (method, path) == ("GET", "/api/dashboard"):
+            return 200, [{"id": 7, "name": "Demo"}]
+        if (method, path) == ("GET", "/api/dashboard/7"):
+            return 200, {"dashcards": [{"card_id": 11}]}
+        return 500, "archive boom"
+
+    c._api = fake
+    with pytest.raises(RuntimeError, match=r"card 11 archive failed: 500 archive boom"):
+        c.upsert_dashboard("Demo")
+
+
+def test_dashboard_clear_error_names_status_and_body():
+    # P2.34: PUT очистки дашборда игнорировал статус — старые dashcards оставались
+    # висеть рядом с новыми, и повторный прогон не был идемпотентным.
+    c = make_client()
+    c.token = "t"
+
+    def fake(method, path, data=None):
+        if (method, path) == ("GET", "/api/dashboard"):
+            return 200, [{"id": 7, "name": "Demo"}]
+        if (method, path) == ("GET", "/api/dashboard/7"):
+            return 200, {"dashcards": [{"card_id": 11}]}
+        if (method, path) == ("PUT", "/api/card/11"):
+            return 200, None
+        return 502, "clear boom"
+
+    c._api = fake
+    with pytest.raises(RuntimeError, match=r"dashboard 'Demo' clear failed: 502 clear boom"):
+        c.upsert_dashboard("Demo")
+
+
 def test_upsert_dashboard_creates_when_absent():
     c = make_client()
     c.token = "t"

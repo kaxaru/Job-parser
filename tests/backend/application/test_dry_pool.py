@@ -72,3 +72,13 @@ def test_format_says_no_matches_when_blocklist_misses_the_cache(monkeypatch):
         "  отсев: -",
         "  блок-лист работодателей: совпадений в кеше нет",
     ]
+
+
+def test_legacy_unconfigured_source_never_counts_as_hh():
+    """Persisted `_source`, которого нет в SOURCES (старый кеш/опечатка адаптера), остаётся
+    своим именем, но не HH: иначе запись ушла бы в автоотклик, который необратим."""
+    records = [_hh("1"), _hh("8", source="linkedin")]
+    report = dry_pool.build_report(records, PoolInputs(marks={}))
+    assert records[1].vacancy.source == "linkedin"    # имя сохранено, но это не HH
+    assert [c.id for c in report.pool] == ["1"]
+    assert report.rejected == {"не HH": 1}

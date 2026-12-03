@@ -15,6 +15,7 @@ from hrwork.application.apply.candidates import Candidate, employer_blocked, pic
 from hrwork.application.apply.forms.form_status import skippable_form_ids
 from hrwork.application.apply.runtime.store import store
 from hrwork.config import ACCOUNT, log
+from hrwork.domain.source import HH_SOURCE
 from hrwork.infrastructure.storage import vacancy_repository
 
 TOP_N = 10          # строк в топах работодателей и тайтлов
@@ -55,7 +56,7 @@ def build_report(records: list[Any], inputs: PoolInputs,
         # По всему кешу HH, а не только по отсеву: отметка или анкета стоят в `_reject_reason`
         # раньше блок-листа, и отбитое ими название иначе не попало бы в список написаний.
         blocked_employers=_by_count(Counter(r.vacancy.employer for r in records
-                                            if r.vacancy.source == "hh"
+                                            if r.vacancy.source == HH_SOURCE
                                             and employer_blocked(r.vacancy.employer))),
         blocklist_active=candidates.APPLY_EMPLOYER_BLOCK is not None,
     )

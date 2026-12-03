@@ -18,6 +18,7 @@ from hrwork.config import (
     TALANTO_PARAMS,
     log,
 )
+from hrwork.domain.country import is_no_place
 from hrwork.domain.experience import Experience
 from hrwork.domain.models import REMOTE_CITY
 from hrwork.domain.parsing import build_vacancy, is_hard_non_it
@@ -56,27 +57,22 @@ class TalantoCfg:
 CFG = TalantoCfg()
 
 
-# Подписи локации talanto, означающие «места нет», а не город. Это СЛОВАРЬ ПОРТАЛА (ACL):
-# какими словами конкретный портал называет отсутствие привязки — знание о портале, а во что
-# они превращаются — доменная константа REMOTE_CITY, одна на все источники.
-# Замер по кешу 08.08.2026: «Anywhere in the World» 326 записей, «Worldwide» 8, «World» 5,
-# «Удалённо»/«Удаленно» 3 лежали отдельными бакетами рядом с «Remote» (9 286) — ровно тот
-# дефект, ради которого REMOTE_CITY и заводилась (инцидент 07.08.2026: 11 978 против 219).
-# Уточнённые формы («Remote - Europe», «Удалённо по РФ») НЕ сводятся: там есть география,
-# и терять её нельзя — это не «места нет», а «место названо широко».
-_NO_PLACE_LABELS = frozenset({
-    "remote", "remote work", "worldwide", "world", "anywhere", "anywhere in the world",
-    "удаленно", "удаленка", "удаленная работа",
-})
+# Подписи «места нет» ведёт ДОМЕН (`country.is_no_place`) — один словарь на все источники.
+# Здесь остаётся только знание портала о ФОРМЕ поля: talanto.location бывает списком стран
+# («Anywhere in the World, 🇦🇩 Andorra, …» до 2400 симв.), поэтому «места нет» проверяется
+# по первому сегменту до запятой. Уточнённые формы («Remote - Europe», «Удалённо по РФ»)
+# не сводятся: там названо ограничение найма, и терять его нельзя (замер 08.08.2026:
+# «Anywhere in the World» 326 записей, «Worldwide» 8, «World» 5, «Удалённо» 3 — все лежали
+# отдельными бакетами рядом с «Remote», 9 286).
 
 
 def _clean_city(loc: str | None) -> str:
     """talanto.location бывает списком стран («Anywhere in the World, 🇦🇩 Andorra, …» до 2400
     симв.) вместо города — это мусор в измерении «город» (ломал верстку дашборда). Берём
     первый сегмент до запятой и режем длину; настоящий город («Москва (м. Киевская)») цел.
-    Сегмент, означающий «места нет», сводится к доменной REMOTE_CITY (`_NO_PLACE_LABELS`)."""
+    Сегмент, означающий «места нет», сводится к доменной REMOTE_CITY (`country.is_no_place`)."""
     head = " ".join((loc or "").split(",")[0].split())
-    if head.lower().replace("ё", "е") in _NO_PLACE_LABELS:
+    if head and is_no_place(head):
         return REMOTE_CITY
     return head[:80]
 
@@ -159,6 +155,7 @@ def _normalize(it: dict[str, Any], full: dict[str, Any] | None = None, *,
         enriched = bool(full_desc)
         at = storage.now_iso() if enriched else None
     name = it.get("title", "")
+    detect_text = name + " " + snippet
     vac = build_vacancy(
         vid=_cache_key(it),                     # неймспейс — не сталкивается с id HH/hirify
         name=name,
@@ -168,7 +165,7 @@ def _normalize(it: dict[str, Any], full: dict[str, Any] | None = None, *,
         experience=Experience.from_grades([it.get("level")]),
         # мягкий доменный парсер: пусто/незнакомое -> None, дефолт OFFICE ставим здесь
         schedule=Schedule.from_talanto(it.get("remote_type")) or Schedule.OFFICE,
-        detect_text=name + " " + snippet,       # skills в detect_text -> штатный детект стека
+        detect_text=detect_text,
         employer=it.get("company") or "",
         created_at=it.get("published_at"),
         published_at=it.get("published_at"),    # переоткрытие не трекается
@@ -177,6 +174,7 @@ def _normalize(it: dict[str, Any], full: dict[str, Any] | None = None, *,
     )
     return VacancyRecord(vacancy=vac, url=f"https://talanto.work/jobs/{it.get('id', '')}",
                          description_html=desc_html, requirement=snippet,
+                         detect_text=detect_text,
                          sig=_sig(it), enriched=enriched, enriched_at=at)
 
 

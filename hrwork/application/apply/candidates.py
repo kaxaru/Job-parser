@@ -29,6 +29,7 @@ from hrwork.domain.models import Vacancy
 from hrwork.domain.parsing import has_remote
 from hrwork.domain.role import Role
 from hrwork.domain.schedule import Schedule
+from hrwork.domain.source import HH_SOURCE
 
 if TYPE_CHECKING:
     # Только для аннотаций: рантайм-импорт infrastructure из application не тянем (граница
@@ -611,7 +612,7 @@ def _reject_reason(rec: "VacancyRecord", marks: dict[str, str],
     Причина возвращается КОНСТАНТОЙ модуля (см. `REASON_*`), а не литералом: набор
     эксплуатационной наблюдаемости `autoclick._POOL_WATCH_REASONS` собирается из них."""
     v = rec.vacancy
-    if v.source != "hh":
+    if v.source != HH_SOURCE:
         return REASON_NOT_HH                             # автоклик Playwright — только HH
     if v.id in marks:
         return REASON_MARKED

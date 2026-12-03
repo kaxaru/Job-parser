@@ -23,6 +23,7 @@ from hrwork.config import (
     JOBICY_REQUEST_CONCURRENCY,
     log,
 )
+from hrwork.domain.country import is_no_place
 from hrwork.domain.experience import Experience
 from hrwork.domain.models import REMOTE_CITY
 from hrwork.domain.parsing import build_vacancy
@@ -62,25 +63,26 @@ def _grades(it: dict[str, Any]) -> list[str]:
 
 def _city(it: dict[str, Any]) -> str:
     """География найма («USA», «EMEA», «APAC, Australia»). «Anywhere» = места нет -> та же
-    доменная REMOTE_CITY, что у остальных порталов.
+    доменная REMOTE_CITY, что у остальных порталов; словарь «места нет» один на домен
+    (`country.is_no_place`).
 
     Раньше «Anywhere» оставалось как есть, «потому что читается». Намеренность устарела:
     подпись города пользователю видна только в карточке, а КЛЮЧОМ она работает в фасете
     городов ленты и в срезе 01_cities — и там это был отдельный бакет того же состояния
     рядом с «Remote»/«Worldwide»/«Удалённо» (замер по кешу 08.08.2026: jobicy «Anywhere» 7
     записей при 12 268 в бакете Remote). Ровно тот дефект, ради которого REMOTE_CITY
-    и заводилась. Уточнённая география («EMEA», «Canada, USA») НЕ сводится — там есть
-    ограничение найма, и терять его нельзя."""
+    и заводилась. Инлайновая проверка `== "anywhere"` расходилась с доменом: «Worldwide» и
+    «Remote» оставались отдельными бакетами city, но в country при этом не попадали.
+    Уточнённая география («EMEA», «Canada, USA»)
+    НЕ сводится — там есть ограничение найма, и терять его нельзя."""
     geo = " ".join(str(it.get("jobGeo") or "").split())
-    if geo.lower() == "anywhere":
-        return REMOTE_CITY
-    return geo or REMOTE_CITY
+    return REMOTE_CITY if is_no_place(geo) else geo
 
 
 def _countries(it: dict[str, Any]) -> list[str]:
     """`jobGeo` -> страны/регионы найма; «Anywhere» — отсутствие ограничения."""
     geo = " ".join(str(it.get("jobGeo") or "").split())
-    if not geo or geo.lower() == "anywhere":
+    if is_no_place(geo):
         return []
     return [part.strip() for part in geo.split(",") if part.strip()]
 
@@ -92,6 +94,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
     excerpt = str(it.get("jobExcerpt") or "")
     industry = " ".join(str(x) for x in (it.get("jobIndustry") or []))
     when = iso_to_iso(it.get("pubDate"))
+    detect_text = f"{name} {industry} {excerpt} {desc}"
     vac = build_vacancy(
         vid=f"jobicy_{it.get('id')}",            # неймспейс — не сталкивается с id других порталов
         name=name,
@@ -100,7 +103,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
         salary=None,                             # вилки в выдаче нет (поля пустые у всех записей)
         experience=Experience.from_grades(_grades(it)),
         schedule=Schedule.REMOTE,                # портал целиком про удалёнку
-        detect_text=f"{name} {industry} {excerpt} {desc}",
+        detect_text=detect_text,
         employer=str(it.get("companyName") or ""),
         created_at=when,
         published_at=when,
@@ -110,6 +113,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
     )
     return VacancyRecord(vacancy=vac, url=str(it.get("url") or ""),
                          description_html=desc, requirement=excerpt or desc[:SNIPPET_MAX],
+                         detect_text=detect_text,
                          sig=_sig(it), enriched=bool(desc), enriched_at=None)
 
 

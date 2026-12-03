@@ -20,6 +20,7 @@ import os
 import re
 from enum import Enum
 from typing import Any
+from urllib.parse import urlsplit
 
 from hrwork.application.apply import account_session, session, sms
 from hrwork.application.apply.runtime import lock
@@ -48,7 +49,8 @@ _CRED_EMAIL   = '[data-qa="credential-type-EMAIL"]'
 _EMAIL_INPUT  = '[data-qa="applicant-login-input-email"]'
 _PW_TOGGLE    = '[data-qa="expand-login-by-password"]'
 _PW_INPUT     = '[data-qa="applicant-login-input-password"]'
-_ANON_MARKERS = '[data-qa="login"], [data-qa="account-login-form"]'   # видит только аноним
+_ANON_MARKERS = ('[data-qa="login"], [data-qa="account-login-form"], '
+                 'a[href*="/account/login"]')   # видит только аноним (03.12.2026: ссылка «Войти» без data-qa)
 
 # Вход по телефону+SMS (login="phone", не-основной аккаунт). Селекторы сняты с живой формы
 # 15.09.2026: экран 1 — submit-button «Войти»; экран 2 — телефон выбран по умолчанию (radio
@@ -112,15 +114,39 @@ def is_captcha(page: Any) -> bool:
 # (WATCHDOG_KILL_S, 50 минут — меньше ExecutionTimeLimit задачи в 60), а не отдельного вызова.
 
 
+def _same_document(current: str, requested: str) -> bool:
+    """Текущий URL — тот же документ, что просили: совпадают хост и путь (query/якорь не в счёт).
+
+    Доказательство НАВИГАЦИИ, а не «страница HH вообще»: `#HH-React-Root` есть и у предыдущей
+    страницы, поэтому после исключения в `page.goto` его наличие ничего не говорит о переходе."""
+    try:
+        cur, req = urlsplit(str(current)), urlsplit(str(requested))
+    except ValueError:
+        return False
+
+    def host(u: Any) -> str:
+        h = (u.hostname or "").lower()
+        return h[4:] if h.startswith("www.") else h
+
+    return host(cur) == host(req) and cur.path.rstrip("/") == req.path.rstrip("/")
+
+
 def _goto(page: Any, url: str, tries: int = 3) -> bool:
-    """Навигация с ожиданием прохождения DDoS-Guard. True — доехали до HH-приложения."""
+    """Навигация с ожиданием прохождения DDoS-Guard. True — открыт ЗАПРОШЕННЫЙ документ HH.
+
+    «React-корень HH на месте» само по себе НЕ доказывает переход (P1.6): после исключения в
+    `page.goto` (timeout, оборванная сеть, упавший контекст) в DOM остаётся ПРЕДЫДУЩАЯ страница
+    HH, её `#HH-React-Root` проходил прежнюю проверку, и вызывающий читал старую вакансию под
+    новым id — ложное ALREADY или клик не по той карточке. Поэтому успех = корень HH И текущий
+    URL соответствует запрошенному (хост+путь, `_same_document`)."""
     for attempt in range(tries):
         with contextlib.suppress(Exception):
             page.goto(url, wait_until="domcontentloaded")
         with contextlib.suppress(Exception):
             page.wait_for_selector(_HH_ROOT, timeout=20_000)
-            page.wait_for_timeout(800)
-            return True
+            if _same_document(str(page.url), url):
+                page.wait_for_timeout(800)
+                return True
         # челлендж не уступил — дать ему дожевать JS и повторить. Чтение title/body
         # обёрнуто: во время навигации DDoS-Guard контекст рушится («Execution context
         # was destroyed») и голый page.title() уронил бы весь прогон.

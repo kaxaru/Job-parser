@@ -58,8 +58,9 @@ def pipeline(tmp_path, monkeypatch):
     monkeypatch.setattr(files, "SOURCES", ["fake"])
     monkeypatch.setattr(run_status, "COLLECT_RUN_FILE", tmp_path / "collect_run.json")
     # Коллектор — `hrwork/application/collect.py` (hh.py — тонкая обёртка над ним).
+    # Репозиторий подменяется на ФАБРИКЕ: она объявлена единственной точкой создания.
     monkeypatch.setattr(collect, "SOURCES", ["fake"])
-    monkeypatch.setattr(collect, "JsonVacancyRepository", lambda: JsonVacancyRepository(raw))
+    monkeypatch.setattr(collect, "vacancy_repository", lambda: JsonVacancyRepository(raw))
     monkeypatch.setattr(collect, "get_source", lambda name, proxies=(): fake)
     monkeypatch.setattr(collect, "load_proxies", lambda: SimpleNamespace(enabled=False))
     return SimpleNamespace(raw=raw, meta=meta, fake=fake, monkeypatch=monkeypatch)

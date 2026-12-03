@@ -43,8 +43,8 @@ Tmp создаётся рядом, а не в системном temp, пото�
 ## Репозиторий
 
 **`VacancyRecord`** (`repository.py::VacancyRecord`) — сущность плюс payload хранения:
-`vacancy: Vacancy` + `url`, `description_html`, `requirement`, `sig`, `enriched`,
-`enriched_at`.
+`vacancy: Vacancy` + `url`, `description_html`, `requirement`, `detect_text`, `sig`,
+`enriched`, `enriched_at`.
 
 Разделение принципиально: домен не знает про HTML описания, URL портала и маркеры кеша.
 `Vacancy` остаётся чистой, всё внешнее висит на записи.
@@ -124,9 +124,15 @@ weworkremotely, lever, smartrecruiters),
   "_dv": "7c2e86237020",
   "_emp": ["labor_code"],
   "_ev": "c53c7641c03c",
+  "_dt": "Python-разработчик …полный текст карточки…",
   "description_html": "<p>…</p>"
 }
 ```
+
+`_dt` — точный `detect_text`, по которому на СБОРЕ посчитаны техы/роль/формы. Пишется,
+только если `name + snippet.requirement` не восстанавливает его (HH после enrich, длинные
+описания); старый кеш без `_dt` читается прежним фолбэком. Без этого поля смена
+`DETECT_SIG`/`EMPLOYMENT_SIG` пересчитывала усечённый сниппет и тихо меняла техы/роль.
 
 Служебные ключи с подчёркиванием — payload хранения, не данные портала.
 
@@ -148,7 +154,8 @@ weworkremotely, lever, smartrecruiters),
 пересчитывать стек (46 с на 81k записей) из-за правки одного слова про ИП. Пока ключа `_ev`
 в записи нет, формы считаются при каждой загрузке — заполнит ближайший `collect`/`enrich`.
 
-**Пишет.** `repository.py::save` / `files.py::save_raw` (атомарно, + `save_meta`).
+**Пишет.** Только `repository.py::save` (атомарно, + `save_meta`); сырьём владеет
+`_to_dict`, второго пути записи нет.
 **Читает.** `repository.py::load`, дальше все потребители.
 
 **Edge cases**
@@ -225,8 +232,9 @@ weworkremotely, lever, smartrecruiters),
 ```
 
 **Пишет.** `storage/run_status.py::save_collect_run` (атомарно). **Читает.**
-`application/collect.py` (база следующего гейта: `fresh + carried`), `/api/health` и баннер
-ленты (`COLLECT_STATUS_PY`).
+`application/collect.py` (база следующего гейта: `fresh + carried` прогона с `saved=true`;
+отчёт `failed`/`skipped` базой не становится — его нули обнулили бы защиту источника),
+`/api/health` и баннер ленты (`COLLECT_STATUS_PY`).
 
 **Почему так.** Отчёт — носитель отказа в эксплуатации: раньше единственным следом
 деградации была строка в `logs/cron_collect.log`, а `wscript` возвращал 0. Нет файла ->

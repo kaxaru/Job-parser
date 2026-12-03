@@ -12,23 +12,24 @@ SmartRecruiters — четвёртый ATS в реестре, но не тако
 описание, а источник продолжит работу. Это graceful degradation на чужой ошибке, а не
 молчаливая потеря списка.
 
+Детали дотягиваются инкрементально через общий `enrich.py::enrich_with_cache`: описания
+из прошлого сбора переиспользуются по `_sig`, а бюджет и потолок времени тратятся на
+новые/изменившиеся карточки ВСЕХ бордов сразу, а не на первые по порядку реестра. Так
+хвост крупных бордов обогащается день за днём, а не остаётся навсегда за первым бордом.
+
 Портал НЕ отдаёт структурную вилку: `salary=None`, как у Greenhouse. Грейд приходит
 полем `experienceLevel` (лейбл вроде `Mid-Senior Level`), поэтому семантику решает
 доменный `Experience.from_grades`, а `Experience.from_title` — только фолбэк.
 
 Автоотклик неприменим: заявка уходит в форму на борде работодателя.
 """
-import asyncio
 from dataclasses import dataclass
-from functools import partial
-from time import monotonic
 from typing import Any
 from urllib.parse import quote
 
 from hrwork.config import (
     ATS_MAX_TIME,
     SMARTRECRUITERS_BOARDS,
-    SMARTRECRUITERS_DETAIL_BATCH,
     SMARTRECRUITERS_DETAIL_CONCURRENCY,
     SMARTRECRUITERS_DETAIL_MAX_TIME,
     SMARTRECRUITERS_ENRICH_MAX,
@@ -39,13 +40,15 @@ from hrwork.config import (
 )
 from hrwork.domain.experience import Experience
 from hrwork.domain.models import REMOTE_CITY
-from hrwork.domain.parsing import build_vacancy
+from hrwork.domain.parsing import build_vacancy, is_hard_non_it
 from hrwork.domain.schedule import Schedule
+from hrwork.infrastructure import storage
 from hrwork.infrastructure.net.http import RETRY_STANDARD, fetch_json_retry
 from hrwork.infrastructure.storage import VacancyRecord
 
 from .ats import collect_boards_fetch, pretty_company
-from .base import Source, it_only, normalize_each, register_source
+from .base import Source, it_only, register_source
+from .enrich import EnrichPlan, enrich_with_cache
 from .hh import BROWSER_UA
 from .text import SNIPPET_MAX, iso_to_iso, strip_html
 
@@ -53,9 +56,10 @@ SOURCE = "smartrecruiters"
 SITE = "https://jobs.smartrecruiters.com"
 API = "https://api.smartrecruiters.com/v1/companies"
 
-#: Ключ, под которым деталь едет рядом с элементом списка до ACL. Внешняя схема остаётся
-#: в `_normalize`; отдельное имя не даёт перепутать её с полем самого портала.
-_DETAIL_KEY = "_detail"
+#: Служебный ключ: борд (компания), с которого пришла карточка. Карточки всех живых бордов
+#: сводятся в один список для общего enrich, а URL и подпись работодателя нормализации
+#: по-прежнему нужны — поэтому компания едет рядом с карточкой, а не отдельным списком.
+_COMPANY_KEY = "_company"
 
 #: Секции `jobAd.sections`, из которых собирается описание. `companyDescription` сюда НЕ
 #: входит: это общий рассказ о работодателе, и в `requirement` он дал бы одинаковую подпись
@@ -230,17 +234,57 @@ def _employer(it: dict[str, Any], company: str) -> str:
     return name or pretty_company(company)
 
 
-def _normalize(it: dict[str, Any], *, company: str) -> VacancyRecord | None:
-    """Элемент списка (+ деталь) -> VacancyRecord (ACL внешней схемы)."""
+def _title(it: dict[str, Any]) -> str:
+    """Тайтл карточки строкой. `str()` — не косметика: `is_hard_non_it` судит по СЫРОМУ
+    полю вне изоляции `normalize_each`, и дрейф схемы (объект вместо строки) ронял бы весь
+    источник — то же правило, что `talanto.py::_title`."""
+    t = it.get("name")
+    return str(t) if t else ""
+
+
+def _company(it: dict[str, Any]) -> str:
+    """Борд карточки: слаг нужен URL и подписи работодателя после сведения бордов."""
+    return str(it.get(_COMPANY_KEY) or "")
+
+
+def _cache_key(it: dict[str, Any]) -> str:
+    """Ключ записи в общем кеше описаний; один и тот же в `vid=` и в `EnrichPlan`."""
+    return f"{SOURCE}_{it.get('id')}"
+
+
+def _sig(it: dict[str, Any]) -> str:
+    """Маркер изменения вакансии для инкрементального enrich — `releasedDate` в ISO-UTC.
+
+    Деталь (`jobAd.sections`) к дате публикации не привязана, но отдельного маркера правки
+    портал не отдаёт: описание без смены даты переживёт max-age кеша
+    (`DESC_CACHE_MAX_AGE_DAYS`), а не будет запрашиваться каждый прогон."""
+    return iso_to_iso(it.get("releasedDate")) or ""
+
+
+def _normalize(it: dict[str, Any], *, company: str,
+               detail: dict[str, Any] | None = None,
+               cached_desc: str | None = None,
+               enriched_at: str | None = None) -> VacancyRecord | None:
+    """Элемент списка (+ деталь из карточки/кеша) -> VacancyRecord (ACL внешней схемы).
+
+    `cached_desc` — описание прошлого сбора, сеть не трогаем; `detail` — свежий ответ
+    `.../postings/{id}`. Оба `None` — карточка без описания (`enriched=False`), она
+    остаётся кандидатом на дозагрузку. `enriched_at` переносится из кеша как есть: от
+    реальной дозагрузки считается max-age, и переиспользование не должно его молоддить.
+    """
     posting_id = it.get("id")
     name = " ".join(str(it.get("name") or "").split())
     if posting_id is None or not name:
         return None
 
-    detail = it.get(_DETAIL_KEY) or {}
-    if not isinstance(detail, dict):
-        detail = {}
-    desc_html = _job_ad_html(detail)
+    if cached_desc is not None:
+        desc_html = cached_desc
+        enriched = True
+        at: str | None = enriched_at or storage.now_iso()  # legacy без метки -> часы заводим
+    else:
+        desc_html = _job_ad_html(detail or {})
+        enriched = bool(desc_html)
+        at = storage.now_iso() if enriched else None
     desc = strip_html(desc_html)
     department = _label(it.get("department")) or ""
     function = _label(it.get("function")) or ""
@@ -248,15 +292,16 @@ def _normalize(it: dict[str, Any], *, company: str) -> VacancyRecord | None:
     experience = (Experience.from_grades([_label(it.get("experienceLevel"))])
                   or Experience.from_title(name))
     released = iso_to_iso(it.get("releasedDate"))
+    detect_text = f"{name} {department} {function} {industry} {desc}"
     vac = build_vacancy(
-        vid=f"{SOURCE}_{posting_id}",
+        vid=_cache_key(it),
         name=name,
         city=_city(it),
         city_id="",
         salary=None,                             # структурной вилки у портала нет
         experience=experience,
         schedule=_schedule(it),
-        detect_text=f"{name} {department} {function} {industry} {desc}",
+        detect_text=detect_text,
         employer=_employer(it, company),
         created_at=released,
         published_at=released,
@@ -268,62 +313,25 @@ def _normalize(it: dict[str, Any], *, company: str) -> VacancyRecord | None:
         url=f"{SITE}/{quote(company, safe='')}/{quote(str(posting_id), safe='')}",
         description_html=desc_html,
         requirement=desc[:SNIPPET_MAX],
-        sig=released or "",
-        enriched=bool(desc_html),
-        enriched_at=None,
+        detect_text=detect_text,
+        sig=_sig(it),
+        enriched=enriched,
+        enriched_at=at,
     )
 
 
-async def _attach_details(company: str, postings: list[dict[str, Any]], *,
-                          limit: int | None = None) -> list[dict[str, Any]]:
-    """Добавить `_DETAIL_KEY` к первым `limit` карточкам; остальные — без описания.
+def _normalize_cached(it: dict[str, Any], hit: dict[str, Any]) -> VacancyRecord | None:
+    return _normalize(it, company=_company(it), cached_desc=hit["description_html"],
+                      enriched_at=hit.get("at"))
 
-    Потолок не молчаливый: сколько карточек осталось без деталей, видно в WARNING. Это
-    тот же контракт, что `HIRIFY_ENRICH_MAX`/`TALANTO_ENRICH_MAX`: полный enrich тысяч
-    карточек дороже, чем польза от описания каждой, а `enriched=False` честно говорит,
-    что описания нет.
-    """
-    if not postings:
-        return []
-    budget = SMARTRECRUITERS_ENRICH_MAX if limit is None else max(limit, 0)
-    to_fetch = postings[:budget]
-    skipped = len(postings) - len(to_fetch)
-    if skipped:
-        log.warning("{}: описание не запрашивалось для {} из {} карточек борда {} "
-                    "(лимит {})", SOURCE, skipped, len(postings), company, budget)
-    if not to_fetch:
-        return list(postings)
-    sem = asyncio.Semaphore(SMARTRECRUITERS_DETAIL_CONCURRENCY)
 
-    async def _one(it: dict[str, Any]) -> dict[str, Any]:
-        posting_id = it.get("id")
-        if posting_id is None:
-            return it
-        async with sem:
-            detail = await _fetch_detail(company, str(posting_id))
-        return {**it, _DETAIL_KEY: detail} if detail is not None else it
+def _normalize_fetched(it: dict[str, Any], full: Any) -> VacancyRecord | None:
+    detail = full if isinstance(full, dict) else None
+    return _normalize(it, company=_company(it), detail=detail)
 
-    out: list[dict[str, Any]] = []
-    processed = 0
-    started = monotonic()
-    batch_size = max(SMARTRECRUITERS_DETAIL_BATCH, 1)
-    while processed < len(to_fetch):
-        if monotonic() - started >= SMARTRECRUITERS_ENRICH_SECONDS:
-            log.warning("{}: фаза описаний борда {} остановлена по времени ({} с), "
-                        "осталось {} карточек без деталей", SOURCE, company,
-                        SMARTRECRUITERS_ENRICH_SECONDS, len(to_fetch) - processed)
-            break
-        batch = to_fetch[processed:processed + batch_size]
-        out.extend(await asyncio.gather(*(_one(it) for it in batch)))
-        processed += len(batch)
-    missing = sum(1 for it in out if _DETAIL_KEY not in it)
-    if missing:
-        log.warning("{}: детали не отдались для {} из {} карточек борда {} — "
-                    "описание будет пустым", SOURCE, missing, len(out), company)
-    if processed < len(to_fetch):
-        log.warning("{}: описание не запрашивалось ещё для {} карточек борда {}",
-                    SOURCE, len(to_fetch) - processed, company)
-    return out + to_fetch[processed:] + postings[budget:]
+
+def _normalize_plain(it: dict[str, Any]) -> VacancyRecord | None:
+    return _normalize(it, company=_company(it))
 
 
 @register_source(SOURCE)
@@ -341,13 +349,11 @@ class SmartRecruitersSource(Source):
         if not alive:
             return []
 
-        recs: list[VacancyRecord] = []
+        items: list[dict[str, Any]] = []
         seen: set[str] = set()
         total = 0
-        budget = SMARTRECRUITERS_ENRICH_MAX
         for company, postings in alive.items():
             total += len(postings)
-            fresh: list[dict[str, Any]] = []
             for it in postings:
                 posting_id = it.get("id")
                 if posting_id is None:
@@ -356,11 +362,33 @@ class SmartRecruitersSource(Source):
                 if key in seen:
                     continue
                 seen.add(key)
-                fresh.append(it)
-            detailed = await _attach_details(company, fresh, limit=budget)
-            budget -= min(len(fresh), budget)
-            recs += normalize_each(detailed, partial(_normalize, company=company),
-                                   source=SOURCE)
+                items.append({**it, _COMPANY_KEY: company})
+
+        # Бюджет и потолок времени — на ВСЕ борды сразу: раньше первые 300 карточек одного
+        # борда съедали их целиком, а хвост остальных бордов не обогащался никогда. Кеш по
+        # `_sig` делает прогон продолжением предыдущего: уже скачанные детали не
+        # запрашиваются, бюджет уходит на следующие карточки.
+        plan = EnrichPlan(
+            source=SOURCE,
+            budget=SMARTRECRUITERS_ENRICH_MAX,
+            concurrency=SMARTRECRUITERS_DETAIL_CONCURRENCY,
+            seconds=SMARTRECRUITERS_ENRICH_SECONDS,
+            cache_key=_cache_key,
+            sig=_sig,
+            freshness=_sig,                     # свежие — раньше в бюджет
+            # заведомо не-IT тайтл идёт мимо медленной детали, но НЕ мимо выдачи: карточка
+            # остаётся, а `it_only` решает по роли (тот же отсев, что в talanto/hh).
+            skip=lambda it: is_hard_non_it(_title(it)),
+            missing=lambda detail: not _job_ad_html(detail or {}),
+        )
+        recs = await enrich_with_cache(
+            items,
+            plan=plan,
+            fetch=lambda it: _fetch_detail(_company(it), str(it.get("id"))),
+            normalize_cached=_normalize_cached,
+            normalize_fetched=_normalize_fetched,
+            normalize_plain=_normalize_plain,
+        )
 
         out = it_only(recs)
         log.info("smartrecruiters: собрано {} (бордов {} из {}, карточек {}, дублей {}, "

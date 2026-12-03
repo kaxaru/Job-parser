@@ -23,6 +23,7 @@ from hrwork.config import (
     WEWORKREMOTELY_MAX_TIME,
     log,
 )
+from hrwork.domain.country import is_no_place
 from hrwork.domain.experience import Experience
 from hrwork.domain.models import REMOTE_CITY
 from hrwork.domain.parsing import build_vacancy
@@ -38,7 +39,6 @@ from .text import SNIPPET_MAX, rfc822_to_iso, strip_html
 #: Имя источника — контракт с `config.SOURCES` и persisted `_source` в JSON-кеше.
 #: Строка, а не VO: смена типа сломала бы чтение уже собранного кеша.
 SOURCE = "weworkremotely"
-_ANYWHERE = {"", "anywhere", "anywhere in the world", "worldwide"}
 
 
 @dataclass(frozen=True)
@@ -63,15 +63,16 @@ def _split_title(raw: str) -> tuple[str, str]:
 
 
 def _city(region: str) -> str:
-    """География найма; «Anywhere in the World» — это отсутствие ограничения, а не город."""
+    """География найма; «Anywhere in the World» — это отсутствие ограничения, а не город
+    (`country.is_no_place` — один словарь на все источники)."""
     value = " ".join(region.split())
-    return REMOTE_CITY if value.lower() in _ANYWHERE else value
+    return REMOTE_CITY if is_no_place(value) else value
 
 
 def _countries(region: str) -> list[str]:
     """`region` -> страны найма. «USA Only» -> USA, «Anywhere» -> пусто."""
     value = " ".join(region.split())
-    if value.lower() in _ANYWHERE:
+    if is_no_place(value):
         return []
     if value.lower().endswith(" only"):
         value = value[:-5]
@@ -91,6 +92,8 @@ def _normalize(it: dict[str, str]) -> VacancyRecord | None:
     skills = str(it.get("skills") or "")
     category = str(it.get("category") or "")
     published = rfc822_to_iso(it.get("pubDate"))
+    desc_text = strip_html(desc)
+    detect_text = " ".join([name, skills, category, desc_text])
     vac = build_vacancy(
         vid=f"{SOURCE}_{slug}",
         name=name,
@@ -99,7 +102,7 @@ def _normalize(it: dict[str, str]) -> VacancyRecord | None:
         salary=None,                             # вилки в RSS нет — см. шапку модуля
         experience=Experience.from_title(name),
         schedule=Schedule.REMOTE,                # портал целиком про удалёнку
-        detect_text=" ".join([name, skills, category, strip_html(desc)]),
+        detect_text=detect_text,
         employer=employer,
         created_at=published,
         published_at=published,
@@ -111,7 +114,8 @@ def _normalize(it: dict[str, str]) -> VacancyRecord | None:
         vacancy=vac,
         url=item_url(it),
         description_html=desc,
-        requirement=strip_html(desc)[:SNIPPET_MAX],
+        requirement=desc_text[:SNIPPET_MAX],
+        detect_text=detect_text,
         sig=item_sig(it),
         enriched=bool(desc),
         enriched_at=None,

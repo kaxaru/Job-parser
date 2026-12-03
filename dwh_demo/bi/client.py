@@ -125,7 +125,10 @@ class MetabaseClient:
         Fail fast на ошибке HTTP — как в `find_database`: `_api` отдаёт тело 4xx/5xx
         СТРОКОЙ, и она молча уезжала в `d.get(...)`/`res["id"]`, роняя провижининг
         на `AttributeError: 'str' object has no attribute 'get'` и `TypeError: string
-        indices must be integers` вместо статуса и ответа Metabase."""
+        indices must be integers` вместо статуса и ответа Metabase. Статус проверяется
+        у всех трёх шагов очистки: GET detail, PUT архивации каждой карточки и PUT
+        очистки дашборда — иначе неудачная архивация оставляла старые карточки,
+        а прогон выглядел успешным (дубли при повторном провижининге)."""
         st, dl = self._api("GET", "/api/dashboard")
         if st != 200:
             raise RuntimeError(f"dashboard list failed: {st} {dl}")
@@ -139,12 +142,23 @@ class MetabaseClient:
             if st not in (200, 202):
                 raise RuntimeError(f"dashboard '{title}' failed: {st} {res}")
             return int(res["id"])
-        _, full = self._api("GET", f"/api/dashboard/{d_id}")
+        st, full = self._api("GET", f"/api/dashboard/{d_id}")
+        if st != 200:
+            raise RuntimeError(f"dashboard '{title}' detail failed: {st} {full}")
+        if full is not None and not isinstance(full, dict):
+            raise RuntimeError(f"dashboard '{title}' detail: неожиданный формат ответа: {full!r}")
         for dc in (full or {}).get("dashcards", []):
             cid = dc.get("card_id")
             if cid:
-                self._api("PUT", f"/api/card/{cid}", {"archived": True})
-        self._api("PUT", f"/api/dashboard/{d_id}", {"dashcards": []})
+                # Статус PUT проверяется явно: тело ошибки приходит строкой, и раньше
+                # неудачная архивация молча оставляла старые карточки на дашборде —
+                # повторный провижининг давал дубли при «успешном» прогоне.
+                st, res = self._api("PUT", f"/api/card/{cid}", {"archived": True})
+                if st != 200:
+                    raise RuntimeError(f"card {cid} archive failed: {st} {res}")
+        st, res = self._api("PUT", f"/api/dashboard/{d_id}", {"dashcards": []})
+        if st != 200:
+            raise RuntimeError(f"dashboard '{title}' clear failed: {st} {res}")
         return d_id
 
     def set_dashboard(self, d_id: int, dashcards: list[dict[str, Any]],

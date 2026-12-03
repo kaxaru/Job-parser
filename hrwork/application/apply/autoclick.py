@@ -170,9 +170,16 @@ def apply_one(page: Any, cand: Candidate, cover_text: str = "",
       APPLIED — отклик отправлен; ALREADY — уже откликались (кнопка заменена на «Чат»);
       FORM — вакансия с вопросами работодателя (в форм-очередь, руками);
       CAPTCHA — HH увёл на проверку, дальше идти бессмысленно;
-      SKIP — откликнуться НЕЛЬЗЯ: архив, внешний сайт, опросник;
+      SKIP — откликнуться НЕЛЬЗЯ: архив, внешний сайт, опросник, страница не открылась;
       UNCONFIRMED — клик был, подтверждения нет (потолок 24ч HH либо `disabled` сабмит)."""
-    browser._goto(page, cand.url)
+    if not browser._goto(page, cand.url):
+        # Навигация не подтверждена: открыт НЕ запрошенный документ (или страница не доехала).
+        # Клика и чтения карточки нет: после неудачного `page.goto` в DOM остаётся ПРЕДЫДУЩАЯ
+        # вакансия, и её «кнопка есть/нет»/«чат» приписались бы cand — ложное ALREADY или
+        # клик не по той карточке (P1.6). SKIP — безопасный исход: слот не тратится, отметок
+        # и записи в журнал нет.
+        log.warning("{}: страница вакансии не открылась — пропускаю, карточку не читаю", cand.id)
+        return ApplyOutcome.SKIP
     if _page_unreadable(page):
         # ни клика, ни поиска кнопки: состояние страницы неизвестно (см. `_page_unreadable`)
         log.warning("{}: состояние страницы неизвестно (url не читается) — пропускаю, "
@@ -534,10 +541,14 @@ def _apply_batch(page: Any, apply_limit: int | None, daily_cap: int,
                           "предохранитель APPLY_UNCONFIRMED_STREAK_MAX. Сессию проверить: "
                           "hh.py autoclick --login", streak)
                 break
+        if status is ApplyOutcome.APPLIED:
+            # Только отклик доказывает, что поток HH жив. FORM/ALREADY НИЧЕГО не отправили, и
+            # сброс ими серии значил бы «после каждого опросника кликаем в стену ещё пять раз»
+            # (P1.5). Серию пропусков FORM/ALREADY по-прежнему снимают: они не признак
+            # блокировки аккаунта.
+            unconfirmed_streak = 0
         if status not in (ApplyOutcome.SKIP, ApplyOutcome.UNCONFIRMED):
             streak = 0                 # любой не-пропуск снимает подозрение
-            unconfirmed_streak = 0     # ...и серию «клик был, подтверждения нет» тоже:
-                                       # ALREADY/FORM доказывают, что поток отклика живой
         time.sleep(random.uniform(*APPLY_PAUSE))
 
     # найденные «уже откликались» — в marks (чтобы не выбирать их впредь); новые отклики
@@ -709,10 +720,21 @@ def _drain_pending(page: Any, daily_cap: int, cover_mode: str = "template") -> i
     * КРУГ НЕ ЗАМКНЁТСЯ: каждый id пробуем не более одного раза за прогон (`seen`); встретили
       возвращённую запись второй раз — очередь прокручена, выходим.
     * КАПЧА — запись возвращаем и дренаж рвём: под капчей следующие клики только вредят.
+    * UNCONFIRMED (клик был, ответа HH нет) — запись НЕ возвращаем по той же причине, что и
+      SKIP: повтор после упора в потолок окна — ещё один бот-сигнал, а реально ушедший отклик
+      следующий прогон всё равно увидит как ALREADY. Серию ведём и рвём дренаж на
+      `APPLY_UNCONFIRMED_STREAK_MAX` — тем же предохранителем и с той же диагностикой, что
+      `_apply_batch`: до этого дренаж после батча продолжал кликать в стену (P1.5).
 
-    НАБЛЮДАЕМОСТЬ: строка «Очередь ленты: обработано N, откликов +K, возвращено R, осталось Q».
-    Систематическая поломка = R>0 при неубывающем Q от прогона к прогону."""
-    applied = returned = 0        # returned — сколько записей легло обратно в очередь
+    НАБЛЮДАЕМОСТЬ: строка «Очередь ленты: обработано N, откликов +K, возвращено R, осталось Q,
+    без подтверждения U». Систематическая поломка = R>0 при неубывающем Q от прогона к прогону."""
+    applied = returned = unconfirmed = 0   # returned — сколько записей легло обратно в очередь
+    unconfirmed_streak = 0        # ПОДРЯД «клик был, ответа HH нет» — упор в потолок окна
+    # Место в скользящем окне HH тратит КАЖДЫЙ клик, а не только подтверждённый отклик:
+    # неподтверждённая попытка — либо уже упор в потолок, либо принятый HH клик, которого
+    # журнал ещё не видел (дожурналит синк). Считать остаток по одним APPLIED значило бы после
+    # первого же UNCONFIRMED сверяться с устаревшей цифрой и досылать клики в стену.
+    window_used = 0
     # Остаток скользящего окна на входе в дренаж. Именно ОСТАТОК, а не проверка «дошли до
     # потолка»: окно общее у батча и дренажа, и батч мог уже съесть его целиком.
     rolling_room = max(0, HH_APPLY_ROLLING_CAP - quota.applied_in_window(store.applied_log()))
@@ -722,7 +744,7 @@ def _drain_pending(page: Any, daily_cap: int, cover_mode: str = "template") -> i
                     HH_APPLY_ROLLING_CAP)
         return 0
     seen: set[str] = set()
-    while store.applied_today() < daily_cap and applied < rolling_room:
+    while store.applied_today() < daily_cap and window_used < rolling_room:
         rec = store.pop_pending()
         if not rec:
             break
@@ -746,18 +768,39 @@ def _drain_pending(page: Any, daily_cap: int, cover_mode: str = "template") -> i
         status = str(res.get("status") or "")
         if status == ApplyOutcome.APPLIED.code:
             applied += 1
+            window_used += 1
+            unconfirmed_streak = 0     # единственный исход, доказывающий, что поток HH жив
         elif status == ApplyOutcome.CAPTCHA.code:
             returned += 1          # в счётчик тоже: строка ниже — сигнал здоровья очереди
             store.requeue_pending(rec)
             log.error("Очередь ленты: HH показал капчу — дренаж ОСТАНОВЛЕН, {} возвращена "
                       "в очередь", vid)
             break
+        elif status == ApplyOutcome.UNCONFIRMED.code:
+            unconfirmed += 1
+            unconfirmed_streak += 1
+            window_used += 1       # клик мог съесть место окна — считаем консервативно
+            log.info("Очередь ленты: {} -> {} (в отклики не зачтено)", vid, status)
+            if unconfirmed_streak >= APPLY_UNCONFIRMED_STREAK_MAX:
+                # Тот же предохранитель и та же диагностика, что в `_apply_batch`: без него
+                # дренаж после батча продолжал кликать в стену, уже упёршись в потолок HH.
+                log.error("Очередь ленты: {} попыток ПОДРЯД не подтвердились (клик был, ответа "
+                          "HH нет) — дренаж ОСТАНОВЛЕН. За скользящие {}ч откликов {} (потолок "
+                          "HH ~{}): похоже, упёрлись в него; если число далеко от потолка — дело "
+                          "в форме отклика (залипший disabled сабмит). Окно: hh.py autoclick "
+                          "--dry-pool; сессия: hh.py autoclick --login",
+                          unconfirmed_streak, quota.ROLLING_WINDOW_H,
+                          quota.applied_in_window(store.applied_log()), HH_APPLY_ROLLING_CAP)
+                break
         else:
+            # FORM/ALREADY/SKIP серию НЕ сбрасывают: они ничего не отправили и не доказывают,
+            # что поток HH жив (P1.5).
             log.info("Очередь ленты: {} -> {} (в отклики не зачтено)", vid, status)
         time.sleep(random.uniform(*APPLY_PAUSE))
     if seen:
         log.info("Очередь ленты: обработано {}, откликов +{}, возвращено в очередь {}, "
-                 "осталось {}", len(seen), applied, returned, len(store.pending()))
+                 "осталось {}, без подтверждения {}", len(seen), applied, returned,
+                 len(store.pending()), unconfirmed)
     if applied:
         log.success("Очередь ленты дренажирована: +{} доп. откликов (26+)", applied)
     return applied

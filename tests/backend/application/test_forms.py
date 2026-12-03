@@ -1,5 +1,6 @@
 """Формы = часть отклика (RFC-003 + авто-submit): origin-гард, resolve (словарь->suggest->LLM),
 try_autofill (полнота -> «Откликнуться»; пробел/пусто -> НЕ шлёт), DOM-литерал вместо exec."""
+import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -506,6 +507,9 @@ def _stub_browser(monkeypatch, autofill_result: bool):
     monkeypatch.setattr(browser, "_launch", lambda *a, **k: object())
     monkeypatch.setattr(browser, "_page", lambda *a, **k: _RunPage())
     monkeypatch.setattr(browser, "_session_state", lambda *_a: browser.LoginState.LOGGED_IN)
+    # Личность — по умолчанию «своя»: реальная сверка читала бы сессию машины и писала
+    # identity.json. Тесты чужой сессии переопределяют это на False.
+    monkeypatch.setattr(forms.account_session, "verify_session", lambda: True)
     monkeypatch.setattr(browser, "_goto", lambda *_a: True)
     monkeypatch.setattr(browser, "is_captcha", lambda *_a: False)
     monkeypatch.setattr(forms, "_open_form", lambda *_a: None)
@@ -522,6 +526,22 @@ class _RunPage:
 
     def wait_for_timeout(self, *_a):
         pass
+
+
+def _stub_playwright(monkeypatch):
+    """Подменить playwright ДО локального импорта внутри run/sweep: реальный sync_playwright
+    поднял бы драйвер браузера."""
+    import contextlib as _ctx
+    import sys
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", type(sys)("playwright.sync_api"))
+    sys.modules["playwright.sync_api"].sync_playwright = _ctx.nullcontext
+
+
+def _recent_journal(n: int) -> list[dict[str, str]]:
+    """n откликов за последний час — база скользящего окна (как в test_autoclick)."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    return [{"id": f"j{i}", "ts": (now - datetime.timedelta(minutes=i + 1)).isoformat()}
+            for i in range(n)]
 
 
 @pytest.fixture
@@ -542,6 +562,9 @@ def drain_env(monkeypatch):
     # откликов машина отправила сегодня.
     monkeypatch.setattr(forms.store, "applied_today", lambda: 0)
     monkeypatch.setattr(forms.store, "daily_cap", lambda: 200)
+    # Скользящее окно считается по журналу: без подмены тест читал бы реальный
+    # applied_log.jsonl машины и результат зависел бы от её прогонов.
+    monkeypatch.setattr(forms.store, "applied_log", list)
     monkeypatch.setattr(forms.store, "remove_form", lambda v: seen["removed"].append(v))
     monkeypatch.setattr(forms.store, "mark_applied", lambda v: seen["marked"].append(v))
     monkeypatch.setattr(forms.store, "bump_quota",
@@ -618,6 +641,116 @@ def test_dry_preview_ignores_the_daily_cap(monkeypatch, drain_env):
     sys.modules["playwright.sync_api"].sync_playwright = _ctx.nullcontext
     _stub_browser(monkeypatch, autofill_result=True)
     monkeypatch.setattr(forms.store, "applied_today", lambda: 200)
+    previewed = []
+    monkeypatch.setattr(forms, "_dry_preview", lambda page, vid, rec: previewed.append(vid))
+    assert forms.run(dry=True) == {"forms": 1, "submitted": 0}
+    assert previewed == ["111"]
+
+
+# ── сессия: чужая личность = «нет сессии» (RFC-004) ──
+# `_session_state` подтверждает лишь «кто-то залогинен»: второй аккаунт в persistent-профиле
+# проходил этот гейт и дренаж отправлял отклики от чужого имени. Личность проверяется ДО
+# любой навигации/отправки; отказ — нормальный пустой результат без записи форм/журнала.
+def test_form_drain_stops_on_foreign_session_without_state(monkeypatch, drain_env):
+    _stub_playwright(monkeypatch)
+    _stub_browser(monkeypatch, autofill_result=True)
+    checked = []
+    monkeypatch.setattr(forms.account_session, "verify_session",
+                        lambda: checked.append("verify") or False)
+    opened = []
+    monkeypatch.setattr(browser, "_goto", lambda page, url: opened.append(url) or True)
+    assert forms.run() == {"forms": 1, "submitted": 0}
+    assert checked == ["verify"]                  # сверка после LOGGED_IN, но до навигации
+    assert opened == []                           # ни одной страницы не открыли
+    assert drain_env["quota"] == 0
+    assert drain_env["journal"] == []
+    assert drain_env["marked"] == []
+    assert drain_env["removed"] == []
+
+
+def test_sweep_stops_on_foreign_session_without_cache_mutation(monkeypatch):
+    _stub_playwright(monkeypatch)
+    _stub_browser(monkeypatch, autofill_result=False)
+    monkeypatch.setattr(forms.account_session, "verify_session", lambda: False)
+    monkeypatch.setattr(forms.store, "forms",
+                        lambda: {"111": {"name": "Backend разработчик",
+                                         "url": "https://hh.ru/vacancy/111"}})
+    monkeypatch.setattr(forms.store, "cached_form_ids", set)
+    cached, opened = [], []
+    monkeypatch.setattr(forms.store, "cache_form", lambda *a, **k: cached.append(a))
+    monkeypatch.setattr(browser, "_goto", lambda page, url: opened.append(url) or True)
+    assert forms.sweep() == {"queue": 1, "swept": 0, "cached": 0}
+    assert opened == []
+    assert cached == []
+
+
+def test_sweep_does_not_cache_fields_when_navigation_is_unconfirmed(monkeypatch):
+    """P1.6: после упавшего goto в DOM остаётся ПРЕДЫДУЩАЯ страница HH. `_goto == False` —
+    поля с неё не извлекаем и не кешируем под текущим id; свип встаёт, кеш не тронут."""
+    _stub_playwright(monkeypatch)
+    _stub_browser(monkeypatch, autofill_result=False)
+    monkeypatch.setattr(forms.store, "forms",
+                        lambda: {"111": {"name": "Backend разработчик",
+                                         "url": "https://hh.ru/vacancy/111"}})
+    monkeypatch.setattr(forms.store, "cached_form_ids", set)
+    writes, opened, extracted = [], [], []
+    monkeypatch.setattr(forms.store, "cache_form", lambda *a, **k: writes.append(a))
+    monkeypatch.setattr(forms, "_open_form", lambda *_a: opened.append("open"))
+    monkeypatch.setattr(forms.form_read, "extract_fields",
+                        lambda page: extracted.append("read") or [])
+    monkeypatch.setattr(browser, "_goto", lambda *_a: False)
+    assert forms.sweep() == {"queue": 1, "swept": 0, "cached": 0}
+    assert opened == []                           # клик по карточке не делали
+    assert extracted == []                        # поля не читали
+    assert writes == []                           # кеш не тронут
+
+
+# ── второй потолок HH: скользящие 24ч (замер 23.09.2026) ──
+# Дневная квота окно не видит: при 189 свободных из 200 HH уже не подтверждал отклики.
+# Окно общее с крон-путём, поэтому дренаж форм обязан остановиться ДО следующего submit.
+def test_form_drain_stops_when_the_rolling_window_is_full(monkeypatch, drain_env):
+    _stub_playwright(monkeypatch)
+    _stub_browser(monkeypatch, autofill_result=True)
+    monkeypatch.setattr(forms, "HH_APPLY_ROLLING_CAP", 45)
+    monkeypatch.setattr(forms.store, "applied_log", lambda: _recent_journal(45))
+    autofilled, opened = [], []
+    monkeypatch.setattr(forms, "try_autofill",
+                        lambda *a, **k: autofilled.append("try") or True)
+    monkeypatch.setattr(browser, "_goto", lambda page, url: opened.append(url) or True)
+    assert forms.run() == {"forms": 1, "submitted": 0}
+    assert opened == []                            # страницу даже не открывали
+    assert autofilled == []                        # и submit не жали
+    assert drain_env["quota"] == 0
+    assert drain_env["journal"] == []
+    assert drain_env["marked"] == []
+    assert drain_env["removed"] == []
+
+
+def test_form_drain_stops_at_the_rolling_cap_mid_queue(monkeypatch, drain_env):
+    """44 отклика в окне при потолке 45 -> проходит ровно один, второй submit не жмётся."""
+    _stub_playwright(monkeypatch)
+    _stub_browser(monkeypatch, autofill_result=True)
+    monkeypatch.setattr(forms, "HH_APPLY_ROLLING_CAP", 45)
+    monkeypatch.setattr(forms.store, "applied_log", lambda: _recent_journal(44))
+    monkeypatch.setattr(forms.store, "forms", lambda: {
+        "111": {"name": "Backend разработчик", "url": "https://hh.ru/vacancy/111"},
+        "222": {"name": "Python-разработчик", "url": "https://hh.ru/vacancy/222"},
+    })
+    monkeypatch.setattr(forms, "_VAC_CTX", {
+        "111": ("ООО Пример", "", "Backend разработчик", None, "between1And3"),
+        "222": ("ООО Пример", "", "Python-разработчик", None, "between1And3"),
+    })
+    assert forms.run() == {"forms": 2, "submitted": 1}
+    assert drain_env["removed"] == ["111"]
+    assert drain_env["journal"] == [("111", "cron")]
+
+
+def test_dry_preview_ignores_a_full_rolling_window(monkeypatch, drain_env):
+    # `--dry` не отправляет, поэтому исчерпанное окно — не повод не показать резолвинг
+    _stub_playwright(monkeypatch)
+    _stub_browser(monkeypatch, autofill_result=True)
+    monkeypatch.setattr(forms, "HH_APPLY_ROLLING_CAP", 45)
+    monkeypatch.setattr(forms.store, "applied_log", lambda: _recent_journal(45))
     previewed = []
     monkeypatch.setattr(forms, "_dry_preview", lambda page, vid, rec: previewed.append(vid))
     assert forms.run(dry=True) == {"forms": 1, "submitted": 0}

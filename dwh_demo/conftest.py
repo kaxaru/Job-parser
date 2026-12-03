@@ -19,13 +19,21 @@ def _fx_rates_are_synthetic(monkeypatch, request):
     Опт-аут маркером `real_fx` — он нужен ровно тем тестам, чей ПРЕДМЕТ и есть сам
     загрузчик курсов: подменять то, что проверяешь, бессмысленно.
 
+    Интеграционный прогон тоже НЕ подменяется. Его курсы пинятся файлом
+    `tests/fixtures/fx_rates.json`, путь проставляет фикстура `cfg` (`FX_FILE` +
+    `Pipeline(fx_file=...)`), и файл обязан читаться по-настоящему: иначе `FX_FILE`,
+    `rates._read` и путь `pipeline.prepare -> load_rates` остаются непроверенными,
+    а BYN-ожидания сверяются с синтетикой из этого модуля, а не с фикстурой.
+    Утечки в юнит нет: `integration` — другой отбор (`-m "not integration"`).
+
     Инцидент 09.08.2026: конвейер начал конвертировать вилки в рубли и по умолчанию читал
     кеш родителя. Юнит-тест сразу же стал зависеть от того, лежит ли файл на диске и какой
     в нём курс, — ровно тот класс дефекта, который аудит того же дня разбирал у родителя
     («тест зелёный, потому что читает чужое состояние машины»). Прогон на чистом клоне
     и на машине владельца обязан давать один результат.
     """
-    if request.node.get_closest_marker("real_fx"):
+    if (request.node.get_closest_marker("real_fx")
+            or request.node.get_closest_marker("integration")):
         return
     from etl import rates
     monkeypatch.setattr(rates, "load_rates", lambda path=None: dict(FX_FOR_TESTS))

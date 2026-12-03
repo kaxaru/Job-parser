@@ -6,7 +6,8 @@
   - GIN trigram      -> поиск по опечаткам/похожести (pg_trgm);
   - btree city/sal   -> обычные фильтры.
 Зарплата кладётся ДВАЖДЫ: нативной вилкой (показать в карточке) и рублёвой серединкой
-`sal_mid_rub` (сравнивать/сортировать). Валюты нормализованы кодом родителя.
+`sal_mid_rub` (сравнивать/сортировать). Валюты нормализованы `etl.rates` (алиасы — копия
+родителя под страж-тестом), курсы — offline-кеш `FX_FILE`: в сеть стенд не ходит.
 Идемпотентно (DROP SCHEMA ... CASCADE). Запуск:
   .venv3/Scripts/python.exe dwh_demo/search_demo/load.py
 """
@@ -17,8 +18,8 @@ from pathlib import Path
 import psycopg2
 from psycopg2.extras import execute_values
 
-# Добираемся до корня hr_work, чтобы переиспользовать парсер ленты (techs/salary/city)
-# и его же курсы валют, и до dwh_demo — за общим transform стенда (strip_html).
+# Добираемся до корня hr_work, чтобы переиспользовать парсер ленты (techs/salary/city),
+# и до dwh_demo — за общим transform стенда (strip_html) и его offline-курсами (`etl.rates`).
 DWH = Path(__file__).resolve().parents[1]
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -27,13 +28,13 @@ from hrwork.config import PG_DSN  # noqa: E402   # PG_DSN — единый ис�
 from hrwork.domain.freshness import parse_dt  # noqa: E402   # наивная дата = UTC (как в домене)
 from hrwork.domain.parsing import parse_vacancy  # noqa: E402   # data/ -> domain/ (рефактор)
 
-# to_rub/resolve_currency — единственный ответ проекта на «сколько это в рублях» и «какой
-# это код валюты»: ПУСТАЯ валюта даёт None (а не рубли), RUR/BYR/USDT сводятся к RUB/BYN/USD.
-from hrwork.infrastructure.net.rates import (  # noqa: E402
-    get_rates,
-    resolve_currency,
-    to_rub,
-)
+# Курсы — ТОЛЬКО offline-адаптер стенда: `etl.rates.load_rates` читает суточный кеш
+# (`FX_FILE`, его обновляет родитель) и в сеть не ходит. Родительский `get_rates()` умеет
+# фетчить API и при пустом кеше молча подставляет hardcoded RUB 90 — на свежем клоне без
+# сети это выдуманная шкала. `resolve_currency`/`to_rub` оттуда же: ПУСТАЯ валюта даёт
+# None (а не рубли), RUR/BYR/USDT сводятся к RUB/BYN/USD, нет курса -> `sal_mid_rub IS NULL`
+# (вакансия остаётся в выдаче, но выпадает из зарплатного сравнения).
+from etl.rates import load_rates, resolve_currency, to_rub  # noqa: E402
 
 # strip_html — ОДИН на стенд: копия в этом файле не делала html.unescape, из-за чего
 # в description доезжали `&quot;`/`&amp;`, выдача экранировала `&` второй раз («R&amp;D»
@@ -89,9 +90,10 @@ CREATE TABLE search_demo.vacancies (
 def main():
     with open(RAW, encoding="utf-8") as f:
         raw = json.load(f)
-    # Курсы берём ОДИН РАЗ на прогон: перечитывание посреди загрузки дало бы разным
-    # вакансиям разные курсы, и сортировка по sal_mid_rub перестала бы быть одной шкалой.
-    rates = get_rates()
+    # Курсы берём ОДИН РАЗ на прогон из offline-кеша (`FX_FILE`, TTL ведёт родитель):
+    # перечитывание посреди загрузки дало бы разным вакансиям разные курсы, и сортировка
+    # по sal_mid_rub перестала бы быть одной шкалой.
+    rates = load_rates()
     rows = []
     for item in raw:
         v = parse_vacancy(item)

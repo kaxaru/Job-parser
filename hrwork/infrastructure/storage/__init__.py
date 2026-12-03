@@ -14,7 +14,6 @@ from .files import (
     load_raw,
     now_iso,
     save_meta,
-    save_raw,
 )
 from .jsonio import atomic_write_bytes, atomic_write_json, read_json_or
 from .marks import MARK_VALUES, load_marks, update_marks
@@ -45,7 +44,6 @@ __all__ = [
     "now_iso",
     "read_json_or",
     "save_meta",
-    "save_raw",
     "update_marks",
     "vacancy_repository",
 ]

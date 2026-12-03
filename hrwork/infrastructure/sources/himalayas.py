@@ -114,6 +114,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
     excerpt = str(it.get("excerpt") or "")
     cats = " ".join(str(c) for c in (it.get("categories") or []))
     pub = ts_to_iso(it.get("pubDate"))
+    detect_text = f"{name} {cats} {excerpt} {desc}"
     vac = build_vacancy(
         vid=_vid(it),
         name=name,
@@ -122,7 +123,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
         salary=_salary(it),
         experience=Experience.from_grades(it.get("seniority") or []),
         schedule=Schedule.REMOTE,                # портал целиком про удалёнку
-        detect_text=f"{name} {cats} {excerpt} {desc}",
+        detect_text=detect_text,
         employer=_employer(it),                  # НЕ companyName — там заглушка, см. _employer
         created_at=pub,
         published_at=pub,
@@ -132,6 +133,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
     )
     return VacancyRecord(vacancy=vac, url=str(it.get("applicationLink") or it.get("guid") or ""),
                          description_html=desc, requirement=excerpt or desc[:SNIPPET_MAX],
+                         detect_text=detect_text,
                          sig=_sig(it), enriched=bool(desc), enriched_at=None)
 
 

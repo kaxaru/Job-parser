@@ -65,6 +65,10 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
     desc = str(it.get("description") or "")
     created = ts_to_iso(it.get("created_at"))
     slug = str(it.get("slug") or "")
+    # Описание идёт в детект целиком: у портала нет структурных навыков, и стек
+    # угадывается только по тексту вакансии. Тот же текст сохраняем в записи (`_dt`),
+    # иначе повторная детекция по усечённому `requirement` даст другой стек.
+    detect_text = f"{name} {tags} {jtypes} {desc}"
     vac = build_vacancy(
         vid=f"arbeitnow_{slug}",                 # неймспейс — не сталкивается с id других порталов
         name=name,
@@ -73,9 +77,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
         salary=None,                             # вилки в API нет — см. шапку модуля
         experience=None,                         # грейда в API нет — см. шапку модуля
         schedule=Schedule.REMOTE if it.get("remote") else Schedule.OFFICE,
-        # описание идёт в детект целиком: у портала нет структурных навыков, и стек
-        # угадывается только по тексту вакансии
-        detect_text=f"{name} {tags} {jtypes} {desc}",
+        detect_text=detect_text,
         employer=str(it.get("company_name") or ""),
         created_at=created,
         published_at=created,                    # переоткрытий у портала нет — разрыв всегда 0
@@ -84,6 +86,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
     )
     return VacancyRecord(vacancy=vac, url=str(it.get("url") or f"{SITE}/jobs/{slug}"),
                          description_html=desc, requirement=desc[:SNIPPET_MAX],
+                         detect_text=detect_text,
                          sig=_sig(it), enriched=bool(desc),
                          enriched_at=None)
 

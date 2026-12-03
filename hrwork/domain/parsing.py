@@ -22,6 +22,7 @@ from hrwork.domain.models import Vacancy
 from hrwork.domain.role import Role
 from hrwork.domain.salary import Salary
 from hrwork.domain.schedule import Schedule
+from hrwork.domain.source import parse_source_name
 
 # Маркеры удалёнки в тексте вакансии: HH не всегда проставляет тег "remote", но в описании
 # формат часто указан словами. Стемы с двойной "н" ("удалённ"/"удаленн") и "удалёнк"/"удаленк"
@@ -280,7 +281,30 @@ def _detect_role(name: str, techs: list[str]) -> Role:
     return Role.DEVELOPER if any(t in LANG_KEYS for t in techs) else Role.NON_IT
 
 
-def build_vacancy(*, vid: Any, name: Any, city: Any, city_id: Any, salary: Any,
+def detect_text_from_parts(name: Any, requirement: Any = "", responsibility: Any = "") -> str:
+    """Текст детекции, восстановленный из persisted-полей (тайтл + сниппет).
+
+    Единственная точка фолбэка: `parse_vacancy` и `repository._to_dict` обязаны считать
+    его ОДИНАКОВО — иначе `_dt` либо терялся бы, либо дублировал уже записанный текст."""
+    return ' '.join(filter(None, [name, requirement, responsibility]))
+
+
+def detect_text_of(raw: dict[str, Any]) -> str:
+    """Точный текст, по которому адаптер посчитал техи/роль/формы, из persisted raw.
+
+    `_dt` пишется адаптером в `VacancyRecord.detect_text` как ПОЛНЫЙ текст карточки.
+    Без него `parse_vacancy` собирал текст из `snippet.requirement` — усечённой подписи,
+    и повторная детекция при несовпадении `_dv`/`_ev` меняла техы/роль/занятость
+    (бэклог P2.8). Старый кеш без `_dt` читается прежним фолбэком."""
+    exact = raw.get('_dt')
+    if isinstance(exact, str) and exact:
+        return exact
+    snippet = raw.get('snippet') or {}
+    return detect_text_from_parts(raw.get('name', ''), snippet.get('requirement', ''),
+                                  snippet.get('responsibility', ''))
+
+
+def build_vacancy(*, vid: Any, name: Any, city: Any, city_id: Any, salary: Salary | None,
                   experience: Any, schedule: Any, detect_text: Any, employer: Any,
                   created_at: Any, published_at: Any, responses: Any, source: Any,
                   techs: list[str] | None = None,
@@ -291,20 +315,35 @@ def build_vacancy(*, vid: Any, name: Any, city: Any, city_id: Any, salary: Any,
     Единая точка детекции стека/роли для ВСЕХ ACL — и persisted-dict (parse_vacancy),
     и адаптеров источников (hh/hirify). detect_text = тайтл + текст сниппета/карточки.
 
+    `salary` нормализуется в NET здесь, а не в адаптере: `Vacancy.salary` — инвариант
+    «только net» (models.py), а `repository.py::_to_dict` пишет `"gross": false` всегда.
+    Пропущенная gross-вилка легализовалась бы на диске как net без вычета 13 % — медиана
+    завысилась бы ровно на НДФЛ (бэклог P3.2). `.net()` идемпотентен: уже net-вилка
+    возвращает себя, повторного вычета нет.
+
     `techs` — ГОТОВЫЕ техи из кеша (parse_vacancy, см. DETECT_SIG). Передаются, только
     когда сигнатура словарей совпала; иначе None и считаем заново. Роль от техов дешёвая,
     её всегда считаем здесь — так она не разъедется с текущим ROLE_PATTERNS.
 
     `employment` — то же самое для форм оформления (кеш `_emp`, своя сигнатура
     EMPLOYMENT_SIG). `employment_field` — формы, названные СТРУКТУРНЫМ полем портала
-    (`Employment.from_hh_fields`); они ОБЪЕДИНЯЮТСЯ с найденными в тексте, а не заменяют их:
+    объединяются с найденными в тексте, а не заменяют их:
     поле есть только у hh и заполнено не у всех, а текст называет форму и там, где галочки
-    не проставили. Дублей не будет — объединение идёт через множество, порядок канонический."""
+    не проставили. Дублей не будет — объединение идёт через множество, порядок канонический.
+
+    `source` — имя портала из внешнего мира (адаптер или persisted `_source`), поэтому
+    парсится здесь, на общей границе всех ACL (`source.py::parse_source_name`): пусто -> HH,
+    непустая строка -> как есть (набор порталов открыт: config.SOURCES настраивается),
+    битое не-строковое значение -> служебное `unknown`. Раньше сырое значение доезжало до
+    домена без единой проверки."""
+    if salary is not None:
+        salary = salary.net()
     if techs is None:
         techs = _detect_techs(detect_text)
     if employment is None:
         found = {*employment_field, *detect_employment(detect_text)}
         employment = tuple(emp for emp in Employment if emp in found)
+    source = parse_source_name(source)
     return Vacancy(
         id          = vid,
         name        = name,
@@ -319,7 +358,7 @@ def build_vacancy(*, vid: Any, name: Any, city: Any, city_id: Any, salary: Any,
         created_at   = created_at,
         published_at = published_at,
         responses    = responses,
-        source       = source or 'hh',
+        source       = source,
         employment   = employment,
         countries    = Country.many(countries),
     )
@@ -327,8 +366,8 @@ def build_vacancy(*, vid: Any, name: Any, city: Any, city_id: Any, salary: Any,
 
 def parse_vacancy(raw: dict[str, Any]) -> Vacancy:
     # ACL: persisted raw-dict (схема на диске) -> доменная модель с Value Objects.
-    salary = s.net() if (s := Salary.from_raw(raw.get('salary'))) else None   # net внутри VO
-    snippet = raw.get('snippet') or {}
+    # gross из raw -> net делает фабрика (единый инвариант для всех ACL, см. build_vacancy).
+    salary = Salary.from_raw(raw.get('salary'))
     name = raw.get('name', '')
     return build_vacancy(
         vid          = raw['id'],
@@ -338,13 +377,20 @@ def parse_vacancy(raw: dict[str, Any]) -> Vacancy:
         salary       = salary,
         experience   = Experience.from_code((raw.get('experience') or {}).get('id', '')),
         schedule     = Schedule.from_code((raw.get('schedule') or {}).get('id', '')) or Schedule.OFFICE,
-        detect_text  = ' '.join(filter(None, [
-            name, snippet.get('requirement', ''), snippet.get('responsibility', '')])),
+        # Точный текст, по которому считались техи/формы на СБОРЕ (`_dt`). Фолбэк — старый
+        # кеш без `_dt`: тайтл + сниппет (усечённая подпись), поэтому повторная детекция
+        # на нём и могла расходиться с результатом сбора (см. `detect_text_of`).
+        detect_text  = detect_text_of(raw),
         employer     = (raw.get('employer') or {}).get('name', ''),
         created_at   = raw.get('created_at'),
         published_at = raw.get('published_at'),
         responses    = raw.get('responses'),
-        source       = raw.get('_source') or 'hh',   # портал-источник (зеркалит _city)
+        # Persisted `_source` — внешний вход, парсится на границе ACL: пусто -> HH (кеш до
+        # мульти-портального сбора), непустая строка -> как есть (набор порталов открыт),
+        # битое не-строковое значение -> служебное `unknown`. Старый кеш остаётся читаемым,
+        # а незнакомое имя не выдаётся за HH (иначе попало бы в автоотклик) —
+        # см. `source.py::parse_source_name`.
+        source       = parse_source_name(raw.get('_source')),
         # Готовые техи из кеша — ТОЛЬКО при совпадении сигнатуры словаря. Детекция стека
         # стоила 46 с из 77 на загрузку 81k записей (1.48 млн re.search), и её результат
         # не меняется, пока не менялись ни текст вакансии, ни TECH_PATTERNS. Текст меняется

@@ -106,6 +106,8 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord | None:
     tags = " ".join(str(t) for t in (it.get("filterTags") or []) if t)
     when = str(it.get("activeFrom") or "") or None
     slug = str(it.get("jobUrl") or "")
+    # Описания у эндпоинта нет — детект стека держится на структурных полях.
+    detect_text = f"{name} {techs} {tags} {it.get('techCategory') or ''}"
     vac = build_vacancy(
         vid=f"devitjobs_{it.get('_id')}",
         name=name,
@@ -116,8 +118,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord | None:
         # середины) и «Internship» узнаёт общая таблица грейдов, остальное даёт None.
         experience=Experience.from_grades([it.get("expLevel"), it.get("jobType")]),
         schedule=Schedule.from_devitjobs(it.get("workplace")),
-        # Описания у эндпоинта нет — детект стека держится на структурных полях.
-        detect_text=f"{name} {techs} {tags} {it.get('techCategory') or ''}",
+        detect_text=detect_text,
         employer=str(it.get("company") or ""),
         created_at=when,
         published_at=when,
@@ -126,6 +127,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord | None:
     )
     return VacancyRecord(vacancy=vac, url=f"{SITE}/jobs/{slug}" if slug else SITE,
                          description_html="", requirement=_summary(it, techs),
+                         detect_text=detect_text,
                          sig=when or "",
                          enriched=False,           # полного описания у источника не бывает
                          enriched_at=None)

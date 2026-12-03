@@ -16,7 +16,8 @@
 Поля: `id`, `name`, `city`, `city_id` · `salary: Salary | None` (уже **net**) ·
 `experience: Experience | None` · `schedule: Schedule` (обязателен) · `techs: list[str]` ·
 `role: Role` · `employer` · `created_at` / `published_at` (ISO) · `responses: int | None` ·
-`source` · `employment: tuple[Employment, ...]` (формы оформления, названные в тексте;
+`source: SourceName` (Literal порталов, по умолчанию `HH_SOURCE`; soft-парсер сохраняет
+legacy/неизвестные строки) · `employment: tuple[Employment, ...]` (формы оформления, названные в тексте;
 пустой кортеж = не сказано) · `countries: tuple[Country, ...]` (страны/регионы НАЙМА;
 пустой кортеж = портал не назвал).
 

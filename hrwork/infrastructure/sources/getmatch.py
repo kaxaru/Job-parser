@@ -32,6 +32,7 @@ from hrwork.config import (
     GETMATCH_PAGE_SIZE,
     log,
 )
+from hrwork.domain.country import is_no_place
 from hrwork.domain.experience import Experience
 from hrwork.domain.models import REMOTE_CITY
 from hrwork.domain.parsing import build_vacancy
@@ -79,13 +80,11 @@ CFG = GetmatchCfg()
 # однодневного мероприятия: у него нет ни грейда, ни зарплаты, ни нормального описания.
 _OFFER_TYPE_VACANCY = "vacancy"
 
-# Подписи локации getmatch, означающие «места нет», а не город. Это СЛОВАРЬ ПОРТАЛА (ACL):
-# какими словами конкретный портал называет отсутствие привязки — знание о портале, а во что
-# они превращаются — доменная константа REMOTE_CITY, одна на все источники.
-# Замер по кешу 08.08.2026: «Весь мир» 43 записи и «Worldwide» 12 лежали отдельными бакетами
-# рядом с «Remote» от остальных порталов — ровно тот дефект, ради которого REMOTE_CITY
-# и заводилась (инцидент 07.08.2026: 11 978 против 219).
-_NO_PLACE_LABELS = frozenset({"весь мир", "worldwide"})
+# Подписи «места нет» («Весь мир», «Worldwide») ведёт ДОМЕН (`country.is_no_place`) — один
+# словарь на все источники. Своя копия расходилась с ним: ярлык попадал в город, но не в
+# страну. Замер по кешу 08.08.2026: «Весь мир» 43 записи и «Worldwide» 12 лежали отдельными
+# бакетами рядом с «Remote» от остальных порталов — ровно тот дефект, ради которого
+# REMOTE_CITY и заводилась (инцидент 07.08.2026: 11 978 против 219).
 
 
 def _sig(it: dict[str, Any]) -> str:
@@ -101,13 +100,13 @@ def _cache_key(it: dict[str, Any]) -> str:
 def _city(it: dict[str, Any]) -> str:
     """Город из location_requirements (там он разобран), иначе подпись location_items.
     Пусто ЛИБО подпись «места нет» («Весь мир», «Worldwide») -> доменная REMOTE_CITY:
-    одно состояние — один бакет в фасете городов ленты (см. `_NO_PLACE_LABELS`)."""
+    одно состояние — один бакет в фасете городов ленты (см. `country.is_no_place`)."""
     raws = [str(req.get("city") or "") for req in (it.get("location_requirements") or [])]
     raws += [str(li.get("label") or "") for li in (it.get("location_items") or [])]
     for raw in raws:
         place = raw.strip()
         if place:
-            return REMOTE_CITY if place.lower() in _NO_PLACE_LABELS else place
+            return REMOTE_CITY if is_no_place(place) else place
     return REMOTE_CITY
 
 
@@ -192,6 +191,9 @@ def _normalize(it: dict[str, Any], full: dict[str, Any] | None = None,
     snippet = strip_html(desc_html) or str(it.get("offer_description") or "")
     company = it.get("company") or {}
     published = it.get("published_at")
+    # структурные навыки идут в detect_text, а не в обход _detect_techs: единая точка
+    # детекции стека для всех источников (parsing.build_vacancy); тот же текст — в `_dt`
+    detect_text = f"{name} {_skills(it)} {snippet}"
     vac = build_vacancy(
         vid=_cache_key(it),                     # неймспейс — не сталкивается с id HH/hirify/talanto
         name=name,
@@ -200,9 +202,7 @@ def _normalize(it: dict[str, Any], full: dict[str, Any] | None = None,
         salary=_salary(it),                     # уже net (НДФЛ вычтен в _salary)
         experience=experience,
         schedule=Schedule.from_getmatch(_formats(it)),
-        # структурные навыки идут в detect_text, а не в обход _detect_techs: единая точка
-        # детекции стека для всех источников (parsing.build_vacancy)
-        detect_text=f"{name} {_skills(it)} {snippet}",
+        detect_text=detect_text,
         employer=str(company.get("name") or ""),
         created_at=published,
         published_at=published,                 # переоткрытия у портала нет — разрыв всегда 0
@@ -212,6 +212,7 @@ def _normalize(it: dict[str, Any], full: dict[str, Any] | None = None,
     )
     return VacancyRecord(vacancy=vac, url=f"{SITE}{it.get('url') or ''}",
                          description_html=desc_html, requirement=snippet,
+                         detect_text=detect_text,
                          sig=_sig(it), enriched=enriched, enriched_at=at)
 
 

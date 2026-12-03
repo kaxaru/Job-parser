@@ -107,6 +107,7 @@ def _normalize(it: dict[str, Any], *, org: str) -> VacancyRecord | None:
     desc = str(it.get("descriptionPlain") or "") or strip_html(desc_html)
     team = " ".join(str(categories.get(key) or "") for key in ("department", "team"))
     created = unix_ms_to_iso(it.get("createdAt"))
+    detect_text = f"{name} {team} {desc}"
     vac = build_vacancy(
         vid=f"{SOURCE}_{posting_id}",
         name=name,
@@ -115,7 +116,7 @@ def _normalize(it: dict[str, Any], *, org: str) -> VacancyRecord | None:
         salary=_salary(it),
         experience=_experience(it, name),
         schedule=Schedule.from_lever(it.get("workplaceType")),
-        detect_text=f"{name} {team} {desc}",
+        detect_text=detect_text,
         employer=pretty_company(org),             # имени компании в схеме нет
         created_at=created,
         published_at=created,
@@ -127,6 +128,7 @@ def _normalize(it: dict[str, Any], *, org: str) -> VacancyRecord | None:
         url=str(it.get("hostedUrl") or it.get("applyUrl") or ""),
         description_html=desc_html or desc,
         requirement=desc[:SNIPPET_MAX],
+        detect_text=detect_text,
         sig=created or "",
         enriched=bool(desc_html or desc),
         enriched_at=None,

@@ -6,12 +6,18 @@ RSS не отдаёт работодателя, вилку и формат ра�
   * формат — по ЯВНЫМ фразам описания (`fully remote`, `100% remote`, `удалённо`);
     слабые формулировки не должны красить офисную вакансию в удалёнку;
   * работодатель остаётся пустым: выдуманная компания сломала бы кросс-портальный дедуп.
+
+Пустой ответ ленты — НЕ здоровый ноль: валидный XML с нулём `<item>` и нераспознанное тело
+бросают `ListIncomplete`, иначе прошлые записи источника молча теряются (P2.13).
 """
+import asyncio
+
 import pytest
 
 from hrwork.domain.experience import Experience
 from hrwork.domain.schedule import Schedule
 from hrwork.infrastructure.sources import djinni
+from hrwork.infrastructure.sources.base import ListIncomplete
 
 
 def _item(**kw):
@@ -75,3 +81,46 @@ def test_djinni_stack_is_detected_from_description():
 
 def test_djinni_card_without_guid_or_link_is_dropped():
     assert djinni._normalize(_item(guid="", link="")) is None
+
+
+def test_djinni_valid_feed_without_items_is_not_a_healthy_snapshot(monkeypatch):
+    """P2.13: валидный RSS с нулём `<item>` — троттлинг/смена формата, а не опустевший
+    портал. `[]` здесь отчитался бы здоровым нулём, и прошлые записи источника потерялись
+    бы при сохранении среза."""
+    async def fake_fetch(*args, **kwargs):
+        return (b'<?xml version="1.0" encoding="UTF-8"?>'
+                b'<rss version="2.0"><channel><title>Djinni</title></channel></rss>')
+
+    monkeypatch.setattr(djinni, "fetch_bytes_retry", fake_fetch)
+    with pytest.raises(ListIncomplete, match=r"0 <item>"):
+        asyncio.run(djinni.DjinniSource().collect())
+
+
+def test_djinni_non_rss_body_is_not_a_healthy_snapshot(monkeypatch):
+    """HTML анти-бота/редирект = сбой доставки (`rss.parse_items` -> None), а не пустая
+    выдача: источник обязан сообщить об ошибке, чтобы срез не сохранился нулевым."""
+    async def fake_fetch(*args, **kwargs):
+        return b"<html><body>Just a moment...</body></html>"
+
+    monkeypatch.setattr(djinni, "fetch_bytes_retry", fake_fetch)
+    with pytest.raises(ListIncomplete, match="не отдан или не разобран"):
+        asyncio.run(djinni.DjinniSource().collect())
+
+
+def test_djinni_feed_with_items_still_yields_records(monkeypatch):
+    """Положительный контроль к защите выше: непустая лента не должна считаться сбоем."""
+    feed = (b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<rss version="2.0"><channel><item>'
+            b'<title>Senior Python Developer</title>'
+            b'<link>https://djinni.co/jobs/860283-senior-python-developer/</link>'
+            b'<guid>https://djinni.co/jobs/860283-senior-python-developer/</guid>'
+            b'<description>Python, FastAPI. Fully remote.</description>'
+            b'<pubDate>Sun, 29 Nov 2026 16:25:35 +0200</pubDate>'
+            b'</item></channel></rss>')
+
+    async def fake_fetch(*args, **kwargs):
+        return feed
+
+    monkeypatch.setattr(djinni, "fetch_bytes_retry", fake_fetch)
+    out = asyncio.run(djinni.DjinniSource().collect())
+    assert [r.vacancy.id for r in out] == ["djinni_860283-senior-python-developer"]

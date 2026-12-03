@@ -97,6 +97,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
     # created_at = ПЕРВАЯ публикация, а не updated_at: возраст вакансии в ленте должен
     # считаться от появления, иначе правка описания молодила бы старую вакансию.
     first = str(it.get("first_published") or "") or None
+    detect_text = f"{name} {deps} {desc}"
     vac = build_vacancy(
         vid=f"greenhouse_{it.get('id')}",        # id портала уникален между бордами
         name=name,
@@ -105,7 +106,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
         salary=None,                             # вилки в выдаче нет — см. шапку модуля
         experience=None,                         # грейда в выдаче нет — см. шапку модуля
         schedule=_schedule(it),
-        detect_text=f"{name} {deps} {desc}",
+        detect_text=detect_text,
         employer=str(it.get("company_name") or ""),
         created_at=first,
         published_at=first,                      # переоткрытий портал не отмечает
@@ -114,6 +115,7 @@ def _normalize(it: dict[str, Any]) -> VacancyRecord:
     )
     return VacancyRecord(vacancy=vac, url=str(it.get("absolute_url") or ""),
                          description_html=desc, requirement=desc[:SNIPPET_MAX],
+                         detect_text=detect_text,
                          sig=_sig(it), enriched=bool(desc), enriched_at=None)
 
 
