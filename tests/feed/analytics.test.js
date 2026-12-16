@@ -312,21 +312,29 @@ describe('renderAnalyticsHtml — разметка панели', () => {
   it('рисует период, выборку, раздельные исходы и только сопоставимые сегменты', () => {
     const html = renderAnalyticsHtml(scenarioModel(), { tz: TZ });
     assert.ok(html.includes('<h3>Эффективность резюме</h3>'));
-    assert.ok(html.includes('Общий период: 15.09.2026 – 21.09.2026; отклики старше 3 дн.'));
-    const header = '<th>Профиль</th><th>Откликов (N)</th><th>Ответы</th>'
-      + '<th>Приглашения</th><th>Рассматривается</th><th>Отказы</th><th>Без ответа</th>';
+    assert.ok(html.includes('<div class="analytics-period">'));
+    assert.ok(html.includes('<strong>15.09.2026 — 21.09.2026</strong>'));
+    assert.ok(html.includes('отклики старше 3 дн'));
+    assert.ok(html.includes('class="analytics-profiles"'));
+    assert.ok(html.includes('data-profile="main"'));
+    assert.ok(html.includes('data-profile="acc2"'));
+    assert.ok(html.includes('data-outcome="answered" title="Ответы"><span>Ответы</span><strong>0</strong>'));
+    assert.ok(html.includes('data-outcome="invited" title="Приглашения"><span>Приглаш.</span><strong>2</strong>'));
+    const header = '<tr><th>Профиль</th><th class="num">Откликов (N)</th>'
+      + '<th class="num">Ответы</th><th class="num">Приглашения</th>'
+      + '<th class="num">Рассматривается</th><th class="num">Отказы</th>'
+      + '<th class="num">Без ответа</th></tr>';
     assert.ok(html.includes(header));
-    /* Итоги — счётчики без долей: проценты по разным нишам не сравнение. */
-    assert.ok(html.includes('<tr><td>основной</td><td>5</td><td>0</td><td>2</td>'
-      + '<td>1</td><td>1</td><td>1</td></tr>'));
-    assert.ok(html.includes('<tr><td>Резюме B</td><td>5</td><td>1</td><td>0</td>'
-      + '<td>1</td><td>2</td><td>1</td></tr>'));
+    /* В таблице сегментов профили идут после общего заголовка сегмента. */
+    const rowMain = '<tr class="analytics-segment-row"><th colspan="7">Backend · 1–3 года · Удалённо</th></tr>'
+      + '<tr data-profile="main"><td>основной</td><td class="num">2</td>'
+      + '<td class="num">0 (0%)</td><td class="num">1 (50%)</td><td class="num">1 (50%)</td>'
+      + '<td class="num">0 (0%)</td><td class="num">0 (0%)</td></tr>';
+    const rowAcc2 = '<tr data-profile="acc2"><td>Резюме B</td><td class="num">4</td>'
+      + '<td class="num">1 (25%)</td><td class="num">0 (0%)</td><td class="num">1 (25%)</td>'
+      + '<td class="num">1 (25%)</td><td class="num">1 (25%)</td></tr>';
     assert.ok(html.includes('Мало данных: меньше 30 откликов у профиля — '
       + 'основной (5), Резюме B (5).'));
-    const rowMain = '<tr><td>Backend · 1–3 года · Удалённо</td><td>основной</td><td>2</td>'
-      + '<td>0 (0%)</td><td>1 (50%)</td><td>1 (50%)</td><td>0 (0%)</td><td>0 (0%)</td></tr>';
-    const rowAcc2 = '<tr><td>Backend · 1–3 года · Удалённо</td><td>Резюме B</td><td>4</td>'
-      + '<td>1 (25%)</td><td>0 (0%)</td><td>1 (25%)</td><td>1 (25%)</td><td>1 (25%)</td></tr>';
     /* Порядок строк — /api/accounts, а не «кто успешнее»: основной идёт первым. */
     assert.ok(html.includes(`<tbody>${rowMain}${rowAcc2}</tbody>`));
     assert.equal(html.includes('insight-good'), false);
@@ -337,8 +345,9 @@ describe('renderAnalyticsHtml — разметка панели', () => {
     assert.ok(html.includes('Сегментов только у одного профиля: 3 (откликов 3) — '
       + 'в сравнение не входят.'));
     assert.ok(html.includes('<h3>Вне выдачи (без метаданных)</h3>'));
-    assert.ok(html.includes('<tr><td>основной</td><td>1</td><td>0</td><td>1</td>'
-      + '<td>0</td><td>0</td><td>0</td></tr>'));
+    assert.ok(html.includes('<section class="analytics-secondary">'));
+    assert.ok(html.includes('analytics-profile-muted"'));
+    assert.ok(html.includes('data-outcome="invited" title="Приглашения"><span>Приглаш.</span><strong>1</strong>'));
     assert.ok(html.includes('Дубли журнала схлопнуты по самому раннему отклику на вакансию '
       + 'у профиля: основной — 1.'));
     assert.equal(html.includes('Frontend · 6+ лет · Офис'), false);
@@ -448,14 +457,18 @@ describe('renderAnalytics — загрузка и ошибки', () => {
     assert.deepEqual(calls.map(c => c.url),
       ['api/accounts', 'api/applied', 'api/statuses', 'api/replies']);
     assert.equal(calls.every(c => c.options.signal === controller.signal), true);
-    assert.equal(root.innerHTML.includes('<th>Профиль</th><th>Откликов (N)</th>'
-      + '<th>Ответы</th><th>Приглашения</th><th>Рассматривается</th><th>Отказы</th>'
-      + '<th>Без ответа</th>'), true);
+    assert.equal(root.innerHTML.includes('<th>Профиль</th>'
+      + '<th class="num">Откликов (N)</th><th class="num">Ответы</th>'
+      + '<th class="num">Приглашения</th><th class="num">Рассматривается</th>'
+      + '<th class="num">Отказы</th><th class="num">Без ответа</th>'), true);
     assert.equal(root.innerHTML.includes(
-      '<tr><td>Backend · 1–3 года · Удалённо</td><td>основной</td><td>1</td>'
-      + '<td>0 (0%)</td><td>1 (100%)</td><td>0 (0%)</td><td>0 (0%)</td><td>0 (0%)</td></tr>'
-      + '<tr><td>Backend · 1–3 года · Удалённо</td><td>Резюме B</td><td>1</td>'
-      + '<td>0 (0%)</td><td>0 (0%)</td><td>0 (0%)</td><td>1 (100%)</td><td>0 (0%)</td></tr>',
+      '<tbody><tr class="analytics-segment-row"><th colspan="7">Backend · 1–3 года · Удалённо</th></tr>'
+      + '<tr data-profile="main"><td>основной</td><td class="num">1</td>'
+      + '<td class="num">0 (0%)</td><td class="num">1 (100%)</td><td class="num">0 (0%)</td>'
+      + '<td class="num">0 (0%)</td><td class="num">0 (0%)</td></tr>'
+      + '<tr data-profile="acc2"><td>Резюме B</td><td class="num">1</td>'
+      + '<td class="num">0 (0%)</td><td class="num">0 (0%)</td><td class="num">0 (0%)</td>'
+      + '<td class="num">1 (100%)</td><td class="num">0 (0%)</td></tr></tbody>',
     ), true);
     assert.equal(root.innerHTML.includes('старое'), false);
   });

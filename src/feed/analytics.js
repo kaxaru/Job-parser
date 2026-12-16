@@ -33,6 +33,8 @@ const OUTCOME_COLUMNS = [
   ['rejected', 'Отказы'],
   ['quiet', 'Без ответа'],
 ];
+/* В узкой карточке профиля длинные подписи сокращаем, полный текст — в title. */
+const OUTCOME_SHORT = { invited: 'Приглаш.', considering: 'Рассмотр.' };
 
 const UNKNOWN_ROLE = 'Не указано';
 const UNKNOWN_EXP = 'Не указан';
@@ -240,14 +242,14 @@ function outcomeCell(value, total) {
 }
 
 function outcomeHeaders() {
-  return OUTCOME_COLUMNS.map(([, label]) => `<th>${esc(label)}</th>`).join('');
+  return OUTCOME_COLUMNS.map(([, label]) => `<th class="num">${esc(label)}</th>`).join('');
 }
 
 /* Доли показываем только в сопоставимых сегментах: рядом стоящие проценты по разным
    нишам — это ровно тот «A/B», от которого IDEA.8 уходит. Итоги и призраки — счётчики. */
 function outcomeCells(stats, withShare = false) {
   return OUTCOME_COLUMNS
-    .map(([key]) => `<td>${withShare ? outcomeCell(stats[key], stats.applied) : stats[key]}</td>`)
+    .map(([key]) => `<td class="num">${withShare ? outcomeCell(stats[key], stats.applied) : stats[key]}</td>`)
     .join('');
 }
 
@@ -259,13 +261,21 @@ function sumValues(map) {
   return Object.values(map).reduce((sum, n) => sum + n, 0);
 }
 
-function renderStatsTable(model, codes, totals) {
-  const header = `<tr><th>Профиль</th><th>Откликов (N)</th>${outcomeHeaders()}</tr>`;
-  const rows = codes.map(code => {
+function renderProfileCards(model, codes, totals, muted = false) {
+  const cards = codes.map(code => {
     const stats = totals[code];
-    return `<tr><td>${esc(labelOf(model, code))}</td><td>${stats.applied}</td>${outcomeCells(stats)}</tr>`;
+    const kpis = OUTCOME_COLUMNS.map(([key, label]) => (
+      `<div class="analytics-kpi" data-outcome="${key}" title="${esc(label)}">`
+      + `<span>${esc(OUTCOME_SHORT[key] || label)}</span><strong>${stats[key]}</strong></div>`
+    )).join('');
+    return `<article class="analytics-profile${muted ? ' analytics-profile-muted' : ''}"
+        data-profile="${esc(code)}">
+      <header class="analytics-profile-head"><strong>${esc(labelOf(model, code))}</strong>
+        <span class="analytics-profile-sample">${stats.applied} откликов</span></header>
+      <div class="analytics-kpis">${kpis}</div>
+    </article>`;
   }).join('');
-  return `<div class="insight-scroll"><table><thead>${header}</thead><tbody>${rows}</tbody></table></div>`;
+  return `<div class="analytics-profiles">${cards}</div>`;
 }
 
 /* Чистый билдер HTML — тестируется без DOM. Возвращает разметку для root пустого div
@@ -276,19 +286,20 @@ export function renderAnalyticsHtml(model, { tz } = {}) {
       ? 'Нет откликов с распознаваемой датой — общий период не определить.'
       : `Общий период ещё не набрался: отклики моложе ${model.matureDays} дн не считаются `
         + 'зрелыми, а у профилей нет общего зрелого окна.';
-    return '<h3>Эффективность резюме</h3>'
-      + `<p class="insight-note">${esc(why)}</p>`;
+    return '<div class="analytics-panel"><h3>Эффективность резюме</h3>'
+      + `<p class="insight-note">${esc(why)}</p></div>`;
   }
 
   const { fromMs, toMs } = model.period;
 
-  const periodNote = `Общий период: ${fmtDay(fromMs, tz)} – ${fmtDay(toMs, tz)}; `
-    + `отклики старше ${model.matureDays} дн. Доли показаны только там, где минимум два `
-    + 'профиля откликались на вакансии с одинаковыми ролью, опытом и графиком.';
-
-  let html = '<h3>Эффективность резюме</h3>'
-    + `<p class="insight-note">${esc(periodNote)}</p>`
-    + renderStatsTable(model, model.profiles.map(p => p.code), model.totals)
+  let html = '<div class="analytics-panel">'
+    + '<h3>Эффективность резюме</h3>'
+    + `<div class="analytics-period"><span class="analytics-period-label">Общий период</span>`
+    + `<strong>${fmtDay(fromMs, tz)} — ${fmtDay(toMs, tz)}</strong>`
+    + `<span class="analytics-period-hint">отклики старше ${model.matureDays} дн</span></div>`
+    + '<p class="insight-note">Доли показаны только там, где минимум два профиля '
+    + 'откликались на вакансии с одинаковыми ролью, опытом и графиком.</p>'
+    + renderProfileCards(model, model.profiles.map(p => p.code), model.totals)
     + '<p class="insight-note">Каждый отклик учтён один раз. Приглашение, отказ и статус '
     + '«Рассматривается» на HH имеют приоритет над перепиской. В «Ответах» — остальные '
     + 'отклики с сообщением работодателя, кроме сообщений ботов.</p>';
@@ -312,21 +323,23 @@ export function renderAnalyticsHtml(model, { tz } = {}) {
       + 'сравнивать не с кем.</p>';
   }
 
-  html += '<h3>Сопоставимые сегменты</h3>';
+  html += '<h3 class="analytics-section-title">Сопоставимые сегменты</h3>';
   if (model.segments.length) {
-    const header = '<tr><th>Сегмент (роль · опыт · график)</th><th>Профиль</th>'
-      + `<th>Откликов (N)</th>${outcomeHeaders()}</tr>`;
+    const header = '<tr><th>Профиль</th><th class="num">Откликов (N)</th>'
+      + `${outcomeHeaders()}</tr>`;
     const rows = [];
     for (const seg of model.segments) {
       const segLabel = `${seg.roleLabel} · ${seg.expLabel} · ${seg.scheduleLabel}`;
+      rows.push(`<tr class="analytics-segment-row"><th colspan="${2 + OUTCOME_COLUMNS.length}">`
+        + `${esc(segLabel)}</th></tr>`);
       for (const p of model.profiles) {
         const s = seg.rows[p.code];
         if (!s?.applied) continue;
-        rows.push(`<tr><td>${esc(segLabel)}</td><td>${esc(p.label)}</td>`
-          + `<td>${s.applied}</td>${outcomeCells(s, true)}</tr>`);
+        rows.push(`<tr data-profile="${esc(p.code)}"><td>${esc(p.label)}</td>`
+          + `<td class="num">${s.applied}</td>${outcomeCells(s, true)}</tr>`);
       }
     }
-    html += '<div class="insight-scroll"><table>'
+    html += '<div class="insight-scroll analytics-scroll"><table class="analytics-table analytics-segments">'
       + `<thead>${header}</thead><tbody>${rows.join('')}</tbody>`
       + '</table></div>';
   } else {
@@ -343,11 +356,12 @@ export function renderAnalyticsHtml(model, { tz } = {}) {
     .filter(p => model.ghost[p.code]?.applied > 0)
     .map(p => p.code);
   if (ghostCodes.length) {
-    html += '<h3>Вне выдачи (без метаданных)</h3>'
+    html += '<section class="analytics-secondary"><h3>Вне выдачи (без метаданных)</h3>'
       + '<p class="insight-note">Отклики на вакансии, которых нет в текущей выдаче или '
       + 'у которых нет роли/опыта/графика («призраки»): учтены в итогах профиля, но не '
       + 'в сегментах — сравнивать их не по чему.</p>'
-      + renderStatsTable(model, ghostCodes, model.ghost);
+      + renderProfileCards(model, ghostCodes, model.ghost, true)
+      + '</section>';
   }
 
   const notes = [];
@@ -363,8 +377,7 @@ export function renderAnalyticsHtml(model, { tz } = {}) {
     notes.push(`Записи без распознаваемой даты в общий период не учтены: ${parts}.`);
   }
   if (notes.length) html += `<p class="insight-note">${notes.join(' ')}</p>`;
-
-  return html;
+  return `${html}</div>`;
 }
 
 /* Сеть — только четыре существующих GET-эндпоинта; каждому передаётся один и тот же

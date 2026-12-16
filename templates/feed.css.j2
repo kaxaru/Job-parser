@@ -64,7 +64,7 @@ header h1 { font-size: var(--fs-xl); color: var(--title); }
 #insights-open { color: var(--title); border-color: var(--accent); }
 #insights {
   margin: auto;
-  width: min(1060px, 96vw);
+  width: min(1120px, 96vw);
   max-width: 96vw;
   max-height: 92vh;
   background: var(--paper);
@@ -114,6 +114,75 @@ body:has(#insights[open]) { overflow: hidden; }
 .insight-good { color: #6bcc91; }
 :root[data-theme="light"] .insight-warning { color: #924900; }
 :root[data-theme="light"] .insight-good { color: #116638; }
+
+/* ── «Эффективность резюме»: карточки профилей вместо широкой таблицы ── */
+.analytics-panel { display: flex; flex-direction: column; gap: 12px; min-width: 0; overflow-wrap: anywhere; }
+.analytics-panel > * { margin: 0; }
+.analytics-panel h3 { margin: 0; }
+.analytics-period {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px;
+  padding: 12px 14px; background: var(--bg);
+  border: 1px solid var(--grid); border-radius: 10px;
+}
+.analytics-period-label {
+  color: var(--muted); font-size: var(--fs-xs); text-transform: uppercase;
+  letter-spacing: .06em;
+}
+.analytics-period strong { color: var(--title); font-size: var(--fs-md); font-variant-numeric: tabular-nums; }
+.analytics-period-hint { color: var(--muted-strong); font-size: var(--fs-sm); }
+.analytics-profiles {
+  display: grid; gap: 12px; min-width: 0;
+  grid-template-columns: repeat(auto-fit, minmax(min(310px, 100%), 1fr));
+}
+.analytics-profile {
+  min-width: 0; padding: 14px; background: var(--bg);
+  border: 1px solid var(--grid); border-radius: 10px;
+}
+.analytics-profile-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  margin-bottom: 10px; padding-bottom: 9px; border-bottom: 1px solid var(--grid);
+}
+.analytics-profile-head strong { color: var(--title); font-size: var(--fs-md); overflow-wrap: anywhere; }
+.analytics-profile-sample { color: var(--muted-strong); font-size: var(--fs-sm); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.analytics-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(84px, 100%), 1fr)); gap: 8px; }
+.analytics-kpi {
+  min-width: 0; padding: 8px 10px; background: var(--paper);
+  border: 1px solid var(--grid); border-radius: 8px;
+}
+.analytics-kpi span { display: block; color: var(--muted-strong); font-size: var(--fs-xs); line-height: 1.25; }
+.analytics-kpi strong { display: block; margin-top: 2px; color: var(--title); font-size: var(--fs-lg); font-variant-numeric: tabular-nums; }
+.analytics-scroll { max-width: 100%; border: 1px solid var(--grid); border-radius: 10px; }
+.analytics-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.analytics-table thead th { position: sticky; top: 0; z-index: 1; }
+.analytics-table th, .analytics-table td { padding: 10px 12px; vertical-align: middle; }
+.analytics-table th { line-height: 1.25; }
+.analytics-table th.num { text-align: right; white-space: normal; }
+.analytics-table td.num { text-align: right; white-space: nowrap; }
+.analytics-table td:first-child, .analytics-table th:first-child { text-align: left; }
+.analytics-table tbody tr[data-profile]:hover { background: var(--bg); }
+.analytics-table .analytics-segment-row th {
+  padding: 10px 12px; color: var(--title); font-weight: 700; text-align: left;
+  background: var(--paper); border-top: 1px solid var(--grid); border-bottom: 1px solid var(--grid);
+}
+.analytics-table .analytics-segment-row:first-child th { border-top: 0; }
+.analytics-segments { min-width: 720px; table-layout: fixed; }
+.analytics-segments th:first-child, .analytics-segments td:first-child { width: 17%; }
+.analytics-segments th:nth-child(2), .analytics-segments td:nth-child(2) { width: 10%; }
+.analytics-secondary { display: flex; flex-direction: column; gap: 10px; margin-top: 4px; padding-top: 14px; border-top: 1px solid var(--grid); }
+.analytics-secondary h3 { color: var(--muted-strong); font-size: var(--fs-md); }
+.analytics-profile-muted { background: transparent; border-style: dashed; }
+.analytics-panel .insight-warning {
+  padding: 10px 12px; border: 1px solid color-mix(in srgb, #f1b868 45%, var(--grid));
+  border-radius: 8px; background: color-mix(in srgb, #f1b868 8%, var(--paper));
+}
+.analytics-panel .insight-note { margin: 0; }
+@media (max-width: 700px) {
+  .analytics-profile-head { align-items: flex-start; flex-direction: column; gap: 2px; }
+  .analytics-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .analytics-period { padding: 10px 12px; }
+  .analytics-table { font-size: var(--fs-xs); }
+  .analytics-table th, .analytics-table td { padding: 8px 7px; }
+}
 {% include "kanban.css.j2" %}
 {% include "duplicates.css.j2" %}
 .modal-tools { margin-top: 12px; }
