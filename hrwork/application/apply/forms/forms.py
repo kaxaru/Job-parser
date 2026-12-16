@@ -33,10 +33,11 @@ from hrwork.application.apply.candidates import OutOfScope, employer_blocked, ou
 from hrwork.application.apply.chat import chat_answer
 from hrwork.application.apply.forms import form_fill, form_read
 from hrwork.application.apply.forms.form_status import FormSweepStatus
-from hrwork.application.apply.outcome import SETTLED_MARKS, ApplyChannel
-from hrwork.application.apply.runtime import lock, quota
+from hrwork.application.apply.outcome import SETTLED_MARKS, ApplyChannel, ApplyOutcome
+from hrwork.application.apply.runtime import attempts, lock
+from hrwork.application.apply.runtime.budget import ApplyBudget
 from hrwork.application.apply.runtime.store import store
-from hrwork.config import FORMS_ENABLED, HH_APPLY_ROLLING_CAP, body, log
+from hrwork.config import APPLY_UNCONFIRMED_STREAK_MAX, FORMS_ENABLED, HH_APPLY_ROLLING_CAP, body, log
 
 # Селекторы отклика (submit/поле письма/маркер успеха) и бюджет подтверждения — ОДИН источник
 # на оба боевых пути, см. `selectors.py`. Здесь остаётся только тогл, специфичный для анкеты.
@@ -200,18 +201,14 @@ def _fill_cover(page: Any, vid: str, rec: dict[str, Any], cover_mode: str) -> No
     log.warning("[{}] письмо НЕ вписано (поле не найдено/fill упал) — отклик уйдёт без него", vid)
 
 
-def try_autofill(page: Any, cand: Any, cover_mode: str = "template") -> bool:
-    """Inline авто-отклик на анкету (вызывается из apply_one под гейтом FORMS_ENABLED, страница
-    уже на форме). Резолвит ВСЕ поля; при полноте — заполняет, пишет письмо, ЖМЁТ «Откликнуться»
-    -> True (верификацию делает apply_one). Пустое извлечение, НЕПОЛНЫЙ съём страницы или ХОТЬ
-    ОДИН пробел -> НЕ шлёт, лог -> False (вакансия уходит в форм-очередь, человек пополняет
-    form_answers)."""
+def try_autofill(page: Any, cand: Any, cover_mode: str = "template") -> ApplyOutcome:
+    """Неполная анкета остаётся FORM; после submit требуется подтверждение или сверка."""
     resume_ctx = form_fill.build_resume_ctx()
     snapshot = form_read.extract_form(page)
     fields = list(snapshot.fields)
     if not fields:
         log.info("[{}] анкета без извлечённых полей — в очередь (руками)", cand.id)
-        return False
+        return ApplyOutcome.FORM
     # Полнота СЪЁМА — первый из трёх этапов инварианта (съём -> резолв -> заполнение).
     # Без этой проверки исключение на пятом вопросе оставляло четыре поля, все четыре
     # резолвились, и гейт полноты проходил ПО ОБРЕЗАННОМУ СПИСКУ.
@@ -220,7 +217,7 @@ def try_autofill(page: Any, cand: Any, cover_mode: str = "template") -> bool:
                     "извлеклось (флэки-DOM или незнакомый контрол); отправка по обрезанному "
                     "списку запрещена, вакансия остаётся в очереди",
                     cand.id, snapshot.missed, snapshot.missed + len(fields))
-        return False
+        return ApplyOutcome.FORM
     _, desc, nm = _vacancy_ctx(str(cand.id))      # описание — контекст для «чем интересна вакансия»
     sal_target = form_fill.salary_target(nm or getattr(cand, "name", ""), _vacancy_floor(cand.id),
                                          _vacancy_exp(cand.id))
@@ -234,13 +231,13 @@ def try_autofill(page: Any, cand: Any, cover_mode: str = "template") -> bool:
             log.warning("[{}] ПРОБЕЛ анкеты (нет ответа): {}", cand.id, f.prompt[:90])
         log.warning("[{}] АВТО-ОТКЛИК ПРОПУЩЕН: {}/{} полей без ответа — пополни form_answers "
                     "в resume_profile.json", cand.id, len(gaps), len(fields))
-        return False
+        return ApplyOutcome.FORM
     # Полнота РЕЗОЛВА (выше) и полнота ЗАПОЛНЕНИЯ — разные вещи. `_fill_field` глушит исключения
     # Playwright и возвращает False (селектор разъехался, поле скрыто, вариант не совпал), а
     # раньше результат выбрасывался — и submit жался по форме с дырами. Инвариант «шлём ТОЛЬКО
     # при полноте» обязан покрывать оба этапа.
     # Отдельный список с СУЖЕННЫМ типом (str вместо str | None): гейт `gaps` выше уже вернул
-    # False, если хоть один ответ пуст, и типы это фиксируют — `_fill_field` требует str,
+    # FORM, если хоть один ответ пуст, и типы это фиксируют — `_fill_field` требует str,
     # так что пустой ответ физически не может дойти до заполнения формы.
     ready: list[tuple[form_read.FormField, str, str | None]] = [
         (f, val, own) for f, val, own in resolved if val is not None
@@ -251,7 +248,7 @@ def try_autofill(page: Any, cand: Any, cover_mode: str = "template") -> bool:
             log.warning("[{}] поле НЕ вписалось (селектор/DOM): {}", cand.id, f.prompt[:90])
         log.warning("[{}] АВТО-ОТКЛИК ПРОПУЩЕН: {}/{} полей не заполнилось — отклик ушёл бы "
                     "с дырами", cand.id, len(unfilled), len(fields))
-        return False
+        return ApplyOutcome.FORM
     # ЧТО именно уходит работодателю — в лог до submit. Отклик необратим, а текст свободных
     # полей пишет LLM по чужому описанию вакансии: без этой строки сработавшую инъекцию
     # (и просто неудачную формулировку) нельзя увидеть постфактум ничем.
@@ -262,15 +259,18 @@ def try_autofill(page: Any, cand: Any, cover_mode: str = "template") -> bool:
         log.info("[{}] анкета отправляется: {} -> {}{}", cand.id, f.prompt[:60], val[:200],
                  f" | свой вариант: {own[:200]}" if own else "")
     _fill_cover(page, str(cand.id), {"name": getattr(cand, "name", "")}, cover_mode)
+    if browser.is_captcha(page):
+        return ApplyOutcome.CAPTCHA
+    attempts.reserve(str(cand.id))
     with contextlib.suppress(Exception):
         page.locator(selectors.RESPONSE_SUBMIT).first.click(timeout=5_000)
     if not selectors.wait_response_confirmed(page):   # ВЕРИФИКАЦИЯ: отклик реально ушёл, не «нажали вслепую»
         log.warning("[{}] АВТО-ОТКЛИК НЕ ПОДТВЕРЖДЁН («Вы откликнулись» не появилось за ~{}с) — "
                     "остаётся в очереди; ПРОВЕРЬ КАРТОЧКУ РУКАМИ перед повтором (мог уйти с лагом)",
                     cand.id, selectors.CONFIRM_BUDGET_S)
-        return False
+        return ApplyOutcome.CAPTCHA if browser.is_captcha(page) else ApplyOutcome.UNCONFIRMED
     log.success("[{}] АВТО-ОТКЛИК ОТПРАВЛЕН и ПОДТВЕРЖДЁН: {} полей", cand.id, len(fields))
-    return True
+    return ApplyOutcome.APPLIED
 
 
 def _open_form(page: Any) -> None:
@@ -368,6 +368,9 @@ def sweep(only: str = "", headless: bool = True, refresh: bool = False) -> dict[
                                   "кеш не тронут. Пройди проверку вручную и повтори", vid)
                         break
                     _open_form(page)                           # карточка -> форма (не submit)
+                    if browser.is_captcha(page):
+                        log.error("Свип остановлен: капча при открытии анкеты {}, кеш не тронут", vid)
+                        break
                     # opt_values нужны и в кеше: без них `--dry` показывает превью не тем, чем
                     # оно будет (боевой путь берёт поля с ЖИВОЙ страницы, а превью — отсюда)
                     fields = [{"prompt": f.prompt, "ftype": f.ftype.code, "options": list(f.options),
@@ -421,7 +424,7 @@ def run(dry: bool = False, only: str = "", headless: bool = False,
         cover_mode: str = "template", limit: int = 0) -> dict[str, Any]:
     """Обработать НАКОПЛЕННУЮ форм-очередь тем же авто-путём, что inline apply: полные анкеты ->
     заполнить + «Откликнуться»; пробелы -> лог. `--dry` — только резолвинг; `limit` — максимум
-    ОТПРАВЛЕННЫХ за запуск (дренаж бэклога батчами, не одним залпом).
+    попыток за запуск, включая неподтверждённые (дренаж бэклога батчами).
 
     Суточный потолок HH (`store.daily_cap`) уважается ТАК ЖЕ, как в `autoclick._drain_pending`:
     `limit` — это размер батча, а не защита от лимита площадки (CLI-дефолт `0` = безлимит)."""
@@ -434,7 +437,6 @@ def run(dry: bool = False, only: str = "", headless: bool = False,
     if not dry and not FORMS_ENABLED:
         log.error("forms: авто-обработка требует FORMS_LLM=1 (или запусти с --dry для превью)")
         return {"forms": len(queue), "submitted": 0}
-    applied, marks = store.applied_ids(), store.marks()    # защита от повторного отклика
 
     from playwright.sync_api import sync_playwright
 
@@ -457,34 +459,14 @@ def run(dry: bool = False, only: str = "", headless: bool = False,
         if not account_session.verify_session():
             log.error("Личность сессии HH не совпала — дренаж форм ОСТАНОВЛЕН (причина выше)")
             return {"forms": len(queue), "submitted": 0}
-        cap = store.daily_cap()
-        # Второй потолок HH — скользящие 24ч. Дневная квота его НЕ видит (23.09.2026: счётчик
-        # показывал 189 свободных из 200, а HH уже не подтверждал ни один отклик). Считаем по
-        # журналу, как `autoclick._drain_pending`; `--dry` ничего не шлёт — окно его не
-        # останавливает. Дальше уменьшаем остаток на каждый подтверждённый отклик.
-        rolling_room = 0 if dry else max(
-            0, HH_APPLY_ROLLING_CAP - quota.applied_in_window(store.applied_log()))
+        budget = None if dry else ApplyBudget.open(store.daily_cap(), HH_APPLY_ROLLING_CAP,
+                                                    limit or None)
+        marks = {} if dry else store.marks()
         for vid, rec in queue.items():
-            # Суточная квота ПРОВЕРЯЕТСЯ, а не только инкрементится. Дренаж — такой же
-            # реальный отклик, как крон-путь, и до 08.08.2026 единственным ограничителем был
-            # `--limit` с CLI-дефолтом 0 (безлимит): вечерний `hh.py forms` при выбранных
-            # 200/200 добавлял сверху всю очередь. Ровно так 28.07 пробили лимит HH и словили
-            # капчу — тогда чинили УЧЁТ (bump_quota), а гейт поставить забыли.
-            if not dry and (used := store.applied_today()) >= cap:
-                log.warning("Дневной лимит откликов исчерпан: {}/{} — дренаж форм ОСТАНОВЛЕН, "
-                            "очередь остаётся до завтра", used, cap)
+            if budget is not None and not budget.available:
+                log.info("Лимит попыток исчерпан, остальные анкеты сохранены")
                 break
-            if not dry and rolling_room <= 0:
-                # Окно общее с крон-путём: он мог съесть его целиком, пока очередь копилась.
-                log.warning("Скользящее окно {}ч исчерпано: откликов {} (потолок HH ~{}) — "
-                            "дренаж форм ОСТАНОВЛЕН, очередь остаётся до просадки окна",
-                            quota.ROLLING_WINDOW_H,
-                            HH_APPLY_ROLLING_CAP - rolling_room, HH_APPLY_ROLLING_CAP)
-                break
-            if not dry and limit and submitted >= limit:
-                log.info("Лимит отправки достигнут: {} за запуск", limit)
-                break
-            if not dry and (vid in applied or marks.get(vid) in SETTLED_MARKS):
+            if budget is not None and (vid in budget.blocked or marks.get(vid) in SETTLED_MARKS):
                 log.info("Пропуск {}: уже откликались/отказ — не шлём", vid)
                 continue
             # RFC-004: блок-лист работодателей — здесь, а не в `clean_queue`. Анкета могла лечь в
@@ -501,21 +483,35 @@ def run(dry: bool = False, only: str = "", headless: bool = False,
             if not _is_hh(rec.get("url") or ""):
                 log.warning("Пропуск {}: URL не hh.ru ({})", vid, rec.get("url"))
                 continue
-            if not browser._goto(page, rec["url"]):
-                log.warning("Пропуск {}: страница не открылась", vid)
-                continue
+            opened = browser._goto(page, rec["url"])
             if browser.is_captcha(page):
                 # без этого прогон принимал страницу капчи за анкету без полей и молотил
                 # очередь до конца, укрепляя бот-флаг (28.07: 21 отклик -> стена -> 50 пустых)
                 log.error("HH показал капчу (/account/captcha) — прогон ОСТАНОВЛЕН на {}. "
                           "Пройди проверку вручную: hh.py forms --headed --dry --only {}", vid, vid)
                 break
+            if not opened:
+                log.warning("Пропуск {}: страница не открылась", vid)
+                continue
             _open_form(page)                               # карточка -> форма с вопросами (не submit)
-            if dry:
+            if browser.is_captcha(page):
+                log.error("{}: капча при открытии анкеты, стоп", vid)
+                break
+            if budget is None:
                 _dry_preview(page, vid, rec)
                 continue
             cand = SimpleNamespace(id=vid, name=rec.get("name", ""))
-            if try_autofill(page, cand, cover_mode):
+            outcome = try_autofill(page, cand, cover_mode)
+            budget.record(outcome)
+            if outcome is ApplyOutcome.CAPTCHA:
+                log.error("{}: капча при заполнении анкеты, стоп", vid)
+                break
+            if outcome is ApplyOutcome.UNCONFIRMED:
+                if budget.streak >= APPLY_UNCONFIRMED_STREAK_MAX:
+                    log.error("Серия неподтверждённых анкет, стоп")
+                    break
+                time.sleep(random.uniform(*FORM_PAUSE))
+            if outcome is ApplyOutcome.APPLIED:
                 page.wait_for_timeout(2_500)
                 # Единая точка фиксации (аудит 22.09.2026, §1): анкета снимается с очереди,
                 # затем отметка -> квота -> журнал — ровно тот же набор полей и порядок, что
@@ -529,7 +525,6 @@ def run(dry: bool = False, only: str = "", headless: bool = False,
                                      employer=_vacancy_ctx(vid)[0], via=ApplyChannel.CRON,
                                      ab=None, drop_form=True)
                 submitted += 1
-                rolling_room -= 1                          # следующий submit — только если окно пустит
                 time.sleep(random.uniform(*FORM_PAUSE))    # см. FORM_PAUSE: темп важнее скорости
     log.info("Форм-очередь: {} обработано, {} откликов отправлено", len(queue), submitted)
     return {"forms": len(queue), "submitted": submitted}

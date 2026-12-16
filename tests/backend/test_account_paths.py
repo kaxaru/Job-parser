@@ -23,12 +23,13 @@ if sys.argv[1] != "main":
 from hrwork import config
 from hrwork.application.apply import account_session, browser, session
 from hrwork.application.apply.chat import chat_reply
-from hrwork.application.apply.runtime import bump_state, lock, quota
+from hrwork.application.apply.runtime import attempts, bump_state, lock, quota
 from hrwork.infrastructure.storage import followup, marks
 paths = {
     "session.STATE_FILE": session.STATE_FILE,
     "browser.PROFILE_DIR": browser.PROFILE_DIR,
     "quota.QUOTA_FILE": quota.QUOTA_FILE,
+    "attempts.ATTEMPTS_FILE": attempts.ATTEMPTS_FILE,
     "bump_state.BUMP_FILE": bump_state.BUMP_FILE,
     "followup.CHAT_MESSAGES_FILE": followup.CHAT_MESSAGES_FILE,
     "followup.FORM_VACANCIES_FILE": followup.FORM_VACANCIES_FILE,
@@ -75,6 +76,7 @@ def acc2_paths() -> dict:
     ("session.STATE_FILE", "data/hh_state.json"),
     ("browser.PROFILE_DIR", "data/browser_profile"),
     ("quota.QUOTA_FILE", "data/apply_quota.json"),
+    ("attempts.ATTEMPTS_FILE", "data/apply_attempts.json"),
     ("bump_state.BUMP_FILE", "data/bump_state.json"),
     ("followup.CHAT_MESSAGES_FILE", "data/chat_messages.json"),
     ("followup.FORM_VACANCIES_FILE", "data/form_vacancies.json"),
@@ -99,6 +101,7 @@ def test_main_account_keeps_legacy_paths(main_paths, name, expected):
     ("session.STATE_FILE", "data/accounts/acc2/hh_state.json"),
     ("browser.PROFILE_DIR", "data/accounts/acc2/browser_profile"),
     ("quota.QUOTA_FILE", "data/accounts/acc2/apply_quota.json"),
+    ("attempts.ATTEMPTS_FILE", "data/accounts/acc2/apply_attempts.json"),
     ("bump_state.BUMP_FILE", "data/accounts/acc2/bump_state.json"),
     ("followup.CHAT_MESSAGES_FILE", "data/accounts/acc2/chat_messages.json"),
     ("followup.FORM_VACANCIES_FILE", "data/accounts/acc2/form_vacancies.json"),

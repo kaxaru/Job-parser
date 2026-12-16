@@ -16,17 +16,16 @@
 Город в ключе заблокировал бы эти склейки ради защиты от редкого случая «две РАЗНЫЕ
 вакансии одного работодателя в двух городах» (ZennoLab: Москва + Санкт-Петербург).
 
-ОСОЗНАННЫЙ КОМПРОМИСС: такие пары мы схлопнем и одну вакансию потеряем. Цена принята,
-потому что победитель выбирается по приоритету источников, а первым идёт hh — портал,
-с которого работает автоотклик. То есть теряется копия на второстепенном портале, куда
-откликнуться всё равно нельзя. Подробности — docs/collect.md.
+ОСОЗНАННЫЙ КОМПРОМИСС: в основном наборе остаётся приоритетный портал (обычно hh).
+Сборщик сохраняет и остальные публикации у победителя: в ленте их можно разъединить.
+Для разных названий есть отдельная оценка сходства — она не меняет набор для откликов.
 
 Грейд из тайтла НЕ вычищается: «Junior Python» и «Senior Python» у одного работодателя —
 разные вакансии, склеивать их нельзя.
 """
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Protocol, TypeVar
 
 from hrwork.domain.models import Vacancy
@@ -72,8 +71,8 @@ class _HasVacancy(Protocol):
 R = TypeVar("R", bound=_HasVacancy)
 
 
-def dedup_cross_source(records: Sequence[R],
-                       priority: Sequence[str]) -> tuple[list[R], Counter[str]]:
+def dedup_cross_source(records: Sequence[R], priority: Sequence[str], *,
+                       on_copy: Callable[[R, R], None] | None = None) -> tuple[list[R], Counter[str]]:
     """Убрать копии вакансии, пришедшие с РАЗНЫХ порталов. Возвращает (оставшиеся, сколько
     отброшено по источникам).
 
@@ -85,24 +84,27 @@ def dedup_cross_source(records: Sequence[R],
     там уже задан осмысленно: hh первый, потому что с него работает автоотклик, и терять
     надо копию на портале, куда откликнуться нельзя. Неизвестный источник — в конец.
 
-    Порядок записей сохраняется: вызывающий сохраняет их в кеш как есть."""
+    Порядок сохраняется. `on_copy(победитель, копия)` получает каждую снятую запись
+    ровно один раз, даже если у старшего портала несколько публикаций с тем же ключом."""
     rank = {name: i for i, name in enumerate(priority)}
     last = len(rank)
 
-    winner: dict[tuple[str, str], int] = {}
+    winner: dict[tuple[str, str], R] = {}
     for r in records:
         k = dedup_key(r.vacancy)
         if k is None:
             continue
-        pos = rank.get(r.vacancy.source, last)
-        if k not in winner or pos < winner[k]:
-            winner[k] = pos
+        current = winner.get(k)
+        if current is None or rank.get(r.vacancy.source, last) < rank.get(current.vacancy.source, last):
+            winner[k] = r
 
     kept: list[R] = []
     dropped: Counter[str] = Counter()
     for r in records:
         k = dedup_key(r.vacancy)
-        if k is not None and rank.get(r.vacancy.source, last) > winner[k]:
+        if k is not None and rank.get(r.vacancy.source, last) > rank.get(winner[k].vacancy.source, last):
+            if on_copy is not None:
+                on_copy(winner[k], r)
             dropped[r.vacancy.source] += 1
             continue
         kept.append(r)

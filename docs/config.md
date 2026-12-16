@@ -88,7 +88,8 @@ INFO туда попадали вопрос рекрутера, отправля
   списком, неотличимый от конца выдачи. Упор в сам лимит — уже не «страховка сработала»,
   а WARNING «обход УПЁРСЯ В ЛИМИТ N страниц»: значит выдача не исчерпана и лимит надо поднять.
 - `HIMALAYAS_MAX_PAGES = 5000`, `HIMALAYAS_PAGE_CONCURRENCY = 6`,
-  `HIMALAYAS_BATCH_PAUSE = 0.4` — обход himalayas. Страница жёстко 20, выдача кончается на
+  `HIMALAYAS_BATCH_PAUSE = 0.4`, `HIMALAYAS_EMPTY_CHUNK_RETRIES = 2`,
+  `HIMALAYAS_EMPTY_CHUNK_PAUSE = 30` — обход himalayas. Страница жёстко 20, выдача кончается на
   ~4870-й, так что дефолт покрывает портал ЦЕЛИКОМ (обход рвётся на первой честно пустой
   странице, лишние итерации не тратятся). Замер 07.08.2026: 26 027 вакансий, 4813 страниц,
   41.9 мин. Прежние 2000 стояли из-за памяти — источник копил сырые карточки до конца обхода
@@ -96,17 +97,20 @@ INFO туда попадали вопрос рекрутера, отправля
   выжившие ~37 %. Конкурентность **снижена с 12 до 6** плюс пауза между пачками: портал
   уходил в троттлинг примерно на 1900-м запросе подряд и начинал отдавать пустые страницы,
   неотличимые от конца выдачи, — обход обрывался на 40 % и отчитывался как успешный.
+  Пустая пачка при заявленном `totalCount` больше собранного перезапрашивается целиком
+  после паузы; исчерпав попытки, адаптер пишет `partial_error`, а не «конец выдачи».
 - `JOBICY_COUNT = 100`, `JOBICY_REQUEST_CONCURRENCY = 4`, `JOBICY_INDUSTRIES` (11 значений) —
   jobicy.com. Пагинации у API нет вовсе, есть только `count` с потолком 100, поэтому охват
   набирается перебором индустрий. **Пустая строка в списке — не опечатка**: это запрос без
   фильтра, общая свежая выдача, которая даёт то, что не попало ни в одну индустрию.
 - `GREENHOUSE_BOARDS` (32 слага), `ASHBY_BOARDS` (21 слаг), `LEVER_BOARDS` (12 слагов),
   `SMARTRECRUITERS_BOARDS` (4 идентификатора), `ATS_BOARD_CONCURRENCY = 6`,
-  `ATS_DEAD_BOARDS_WARN = 0.3` — борды работодателей. **Реестр задаёт охват**: API для
+  `ATS_DEAD_BOARDS_WARN = 0.3`, `LEVER_MAX_TIME = 180` — борды работодателей. **Реестр задаёт охват**: API для
   перечисления компаний у платформ нет, борд доступен только по слагу. Из 74 проверенных
   слагов greenhouse/ashby ответили 53. Список протухает молча, когда компания переезжает
   между ATS, поэтому доля молчащих бордов сравнивается с порогом: ниже — INFO с перечнем,
-  выше — WARNING.
+  выше — WARNING. `LEVER_MAX_TIME` — отдельный потолок борда Lever: `jobgether` весит
+  ~47 МБ (3916 карточек) и не укладывается в общий `ATS_MAX_TIME = 120` на пике сбора.
 - `SMARTRECRUITERS_PAGE_SIZE = 100` — максимум страницы API; `SMARTRECRUITERS_MAX_PAGES = 100`
   — страховка от бесконечного offset (10 000 вакансий); `SMARTRECRUITERS_ENRICH_MAX = 300`
   — карточек с описанием за прогон; `SMARTRECRUITERS_ENRICH_SECONDS = 60` — общий потолок
@@ -115,10 +119,12 @@ INFO туда попадали вопрос рекрутера, отправля
   — одновременные запросы деталей и их таймаут
   (общий `ATS_MAX_TIME = 120` — для списка борда, не для одной карточки). Упор в
   `MAX_PAGES` или сбой страницы помечает весь борд неполным, а не отдаёт частичный срез.
-- `DEVITJOBS_URL` — эндпоинт devitjobs.uk. Пагинации нет, весь срез приходит одним запросом
-  (2058 записей). Описания в нём нет вовсе — детект стека идёт по `technologies`.
-- `DEVITJOBS_MAX_TIME = 90` — свой таймаут этого единственного запроса (~4 МБ) вместо
-  `CURL_MAX_TIME`: с 25 с он падал на пике этапа 1 сбора. Ретраи и бэкофф — в адаптере.
+- `DEVITJOBS_URL` — эндпоинт devitjobs.com (до 16.12.2026 — devitjobs.uk, теперь отдаёт
+  HTML-заглушку). Пагинации нет, весь срез приходит одним запросом (~2 МБ). Описания
+  в нём нет вовсе — детект стека идёт по `technologies`.
+- `DEVITJOBS_MAX_TIME = 90` — свой таймаут этого единственного запроса (~2 МБ на 16.12.2026,
+  до ~4 МБ ранее) вместо `CURL_MAX_TIME`: с 25 с он падал на пике этапа 1 сбора. Ретраи
+  и бэкофф — в адаптере.
 - `HABR_API_URL`, `HABR_PAGE_SIZE = 50`, `HABR_PAGE_CONCURRENCY = 6`,
   `HABR_ENRICH_CONCURRENCY = 6`, `HABR_ENRICH_MAX = 600`, `HABR_MAX_TIME = 40` — Хабр Карьера.
   `per_page` больше 50 API игнорирует (проверено 29.11.2026), поэтому 50 — не «скромный», а
@@ -159,9 +165,12 @@ INFO туда попадали вопрос рекрутера, отправля
 - `CURL_MAX_TIME = 25` — таймаут одного HTTP-запроса
 - `HTTP_BACKEND = curl` — либо `httpx` (пул keep-alive, экспериментальный)
 - `CONCURRENCY = 5` (`HH_CONCURRENCY`) · `PAGE_DELAY = 0.25` · `HH_ENRICH_BATCH_MULT = 4`
-  · `HH_ENRICH_STOP_AFTER_EMPTY = 50` — предохранитель enrich: после 50 карточек подряд
-  без описания прогон прекращает дозагрузку и пишет ERROR (0 отключает). Без него протухшая
-  сессия стоила 45 минут: 20k карточек × 5 ретраев, а кеш сохранялся без описаний.
+  · `HH_ENRICH_CONCURRENCY = 5` · `HH_ENRICH_STOP_AFTER_EMPTY = 50` — предохранитель
+  enrich: после 50 карточек подряд без описания прогон прекращает дозагрузку и пишет ERROR
+  (0 отключает). Без него протухшая сессия стоила 45 минут: 20k карточек × 5 ретраев,
+  а кеш сохранялся без описаний. `HH_ENRICH_CONCURRENCY` — отдельный потолок одновременных
+  карточек: веер поиска (`HH_CONCURRENCY=40` в `.env`) на них не переносится, иначе HH
+  отвечает HTML без состояния на всей пачке (15.12.2026).
 - `HIRIFY_PAGE_CONCURRENCY = 10` · `HIRIFY_ENRICH_CONCURRENCY = 8` · `HIRIFY_PER_PAGE = 100`
   (ЗАПРОШЕННЫЙ размер; живой API отдаёт ~15/page) · `HIRIFY_MAX_PAGES = 2500` — страховка
   от бесконечного обхода.
@@ -459,7 +468,8 @@ LLM черновит ответ на поле анкеты **только из �
 `TALANTO_PAGE_CONCURRENCY`, `TALANTO_ENRICH_CONCURRENCY`, `GETMATCH_PAGE_SIZE`,
 `GETMATCH_PAGE_CONCURRENCY`, `GETMATCH_ENRICH_CONCURRENCY`, `GETMATCH_ENRICH_MAX`,
 `GETMATCH_DOH_URL`, `ARBEITNOW_MAX_PAGES`, `ARBEITNOW_PAGE_CONCURRENCY`, `HIMALAYAS_MAX_PAGES`,
-`HIMALAYAS_PAGE_CONCURRENCY`, `HIMALAYAS_BATCH_PAUSE`, `WEB3_TAGS`, `WEB3_TAG_CONCURRENCY`,
+`HIMALAYAS_PAGE_CONCURRENCY`, `HIMALAYAS_BATCH_PAUSE`, `HIMALAYAS_EMPTY_CHUNK_RETRIES`,
+`HIMALAYAS_EMPTY_CHUNK_PAUSE`, `LEVER_MAX_TIME`, `WEB3_TAGS`, `WEB3_TAG_CONCURRENCY`,
 `JOBICY_COUNT`, `JOBICY_INDUSTRIES`, `JOBICY_REQUEST_CONCURRENCY`, `GLOBAL_SOURCES_IT_ONLY`,
 `HABR_API_URL`, `HABR_PAGE_SIZE`, `HABR_PAGE_CONCURRENCY`, `HABR_ENRICH_CONCURRENCY`,
 `HABR_ENRICH_MAX`, `HABR_MAX_TIME`, `DJINNI_RSS_URL`, `WEWORKREMOTELY_FEEDS`,
@@ -470,7 +480,8 @@ LLM черновит ответ на поле анкеты **только из �
 `SMARTRECRUITERS_DETAIL_CONCURRENCY`, `SMARTRECRUITERS_DETAIL_MAX_TIME`.
 
 **Поведение:** `DESC_CACHE_MAX_AGE_DAYS`, `COLLECT_MIN_RATIO`, `COLLECT_SANITY_MIN`,
-`CURL_MAX_TIME`, `HTTP_BACKEND`, `HH_ENRICH_BATCH_MULT`, `HH_CONCURRENCY`, `CACHE_TTL_HOURS`,
+`CURL_MAX_TIME`, `HTTP_BACKEND`, `HH_ENRICH_BATCH_MULT`, `HH_ENRICH_CONCURRENCY`,
+`HH_CONCURRENCY`, `CACHE_TTL_HOURS`,
 `STALE_CACHE_HOURS`,
 `SERVE_PORT`, `HH_DAILY_APPLY_CAP`, `HH_APPLY_ROLLING_CAP`, `APPLY_SKIP_STREAK_MAX`,
 `APPLY_UNCONFIRMED_STREAK_MAX`, `APPLY_EMPLOYER_BLOCKLIST`,

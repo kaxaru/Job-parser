@@ -18,6 +18,7 @@ from typing import Any
 from hrwork.application.apply import account_session, session, taken
 from hrwork.application.apply.chat import chat
 from hrwork.application.apply.outcome import ApplyChannel, VacancyMark
+from hrwork.application.apply.runtime import quota
 from hrwork.application.apply.runtime.store import store
 from hrwork.config import log
 from hrwork.infrastructure.storage import vacancy_repository
@@ -140,14 +141,30 @@ def sync_statuses(headless: bool = True, limit: int | None = None, full: bool = 
         # merge-база = кеш: прогон обновляет поверх, пропуски/сбои не стирают известное
         msgs_out: dict[str, dict[str, Any]] = dict(cached_msgs)
         statuses: dict[str, str] = dict(cached_statuses)
+
+        def checkpoint(i: int) -> None:
+            """Сбросить накопленное на диск на каждом N-м ОБРАБОТАННОМ чате.
+
+            Вызывается во всех ветках цикла, включая кеш и сетевую ошибку: иначе сотый чат,
+            взятый из кеша или не полученный, откладывал бы чекпойнт до следующего круга,
+            а kill в этом окне терял бы всё накопленное после предыдущего сброса."""
+            if i % SYNC_CHECKPOINT_EVERY:
+                return
+            store.save_statuses(statuses)
+            store.save_chat_messages(msgs_out)
+            log.info("  чекпойнт {}/{}: статусов {}, переписок {}",
+                     i, len(chats), len(statuses), len(msgs_out))
+
         for i, c in enumerate(chats, 1):
             vid = str(c["vacancyId"])
             if not full and _sync_from_cache(c, cached_msgs, cached_statuses, seen, now):
                 from_cache += 1                    # база уже содержит кешевые записи
+                checkpoint(i)
                 continue                           # без сети и без sleep
             data = chat.chat_data(req, xsrf, c["chatId"], c["applicantId"])
             if not data:                           # сетевая ошибка — кешевую запись не затираем
                 failed += 1
+                checkpoint(i)
                 continue
             # переписку сохраняем ЗДЕСЬ: chat_data уже получен, отдельных запросов не нужно
             ch = data.get("chat") or {}
@@ -184,16 +201,12 @@ def sync_statuses(headless: bool = True, limit: int | None = None, full: bool = 
                     added += 1
             if i % 50 == 0:
                 log.info("  …{}/{}", i, len(chats))
-            if i % SYNC_CHECKPOINT_EVERY == 0:
-                # ЧЕКПОЙНТ. Обе записи атомарны (tmp + os.replace) и являются MERGE поверх кеша,
-                # поэтому чекпойнт — законченное состояние, а не полуфабрикат: kill сразу после
-                # него теряет максимум SYNC_CHECKPOINT_EVERY последних чатов, и следующий прогон
-                # их просто перекачает (повтор идемпотентен). Журнал пишется поштучно и от
-                # чекпойнта не зависит.
-                store.save_statuses(statuses)
-                store.save_chat_messages(msgs_out)
-                log.info("  чекпойнт {}/{}: статусов {}, переписок {}",
-                         i, len(chats), len(statuses), len(msgs_out))
+            # ЧЕКПОЙНТ. Обе записи атомарны (tmp + os.replace) и являются MERGE поверх кеша,
+            # поэтому чекпойнт — законченное состояние, а не полуфабрикат: kill сразу после
+            # него теряет максимум SYNC_CHECKPOINT_EVERY последних чатов, и следующий прогон
+            # их просто перекачает (повтор идемпотентен). Журнал пишется поштучно и от
+            # чекпойнта не зависит.
+            checkpoint(i)
             time.sleep(random.uniform(0.1, 0.3))   # мягко, но быстрее браузерного пути
     if failed:
         log.warning("Синк: {} чатов не получены (сетевые сбои) — остались кешевыми", failed)
@@ -238,14 +251,13 @@ def _journal_applied_today(today: str = "") -> int:
     """Сколько РАЗНЫХ вакансий журнал знает как откликнутые сегодня (дедуп по id: синк мог
     дожурналировать ту же вакансию вторым каналом).
 
-    Дата берётся из самой записи, вместе с её смещением (наши — локальное, из чатов — +03:00).
-    Расхождение смещений может уронить в «вчера» отклик, сделанный в первый час суток, —
-    ошибка только В МЕНЬШУЮ сторону, то есть в сторону прежнего поведения; завысить счётчик
-    и придушить дневной темп она не может. Ручные отклики (via='hh') считаются намеренно:
-    лимит HH — на аккаунт, а не на бота."""
-    day = today or datetime.date.today().isoformat()
+    Дата берётся из записи и переводится в местную зону (`quota.journal_local_date`), поэтому
+    +03:00 от HH после полуночи относится к тем же суткам, что и наши +04:00. Ручные отклики
+    (via='hh') считаются намеренно: лимит HH — на аккаунт, а не на бота."""
+    day = today or quota.local_date(datetime.datetime.now(datetime.timezone.utc)).isoformat()
     return len({str(e.get("id")) for e in store.applied_log()
-                if str(e.get("ts") or "")[:10] == day})
+                if (d := quota.journal_local_date(str(e.get("ts") or ""))) is not None
+                and d.isoformat() == day})
 
 
 def _reconciled_today() -> int:

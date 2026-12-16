@@ -11,6 +11,7 @@ import os
 import pytest
 
 from hrwork.application.apply import account_session, crm, taken
+from hrwork.application.apply.runtime import quota
 
 MAIN, ACC2 = "data", "accounts/acc2"
 
@@ -94,6 +95,23 @@ def test_accounts_pulse_answers_today_window_last_apply_and_last_sync(data_root,
         "today": 0, "window24": 0, "window_cap": 3, "window_free_at": None,
         "last_applied": "2026-09-10T08:00:00+00:00", "last_sync": None,
     }
+
+
+def test_pulse_today_uses_local_midnight_not_the_date_prefix(data_root, monkeypatch):
+    """23:30 +03:00 = 00:30 +04:00: оба отклика попадают в СЛЕДУЮЩИЕ местные сутки.
+
+    Срез ISO-строки (`[:10]`) записал бы первый отклик во вчера, хотя для машины в +04:00
+    он сделан уже сегодня. Пять знаков доли секунды (метка из синка чатов) не ломают разбор."""
+    local_tz = datetime.timezone(datetime.timedelta(hours=4))
+    monkeypatch.setattr(quota, "_LOCAL_TZ", local_tz)
+    _journal(data_root, [
+        {"id": "1", "ts": "2026-09-15T23:30:21.85756+03:00"},
+        {"id": "2", "ts": "2026-09-16T00:30:00+04:00"},
+        {"id": "3", "ts": "2026-09-15T22:30:00+03:00"},         # 23:30 15-го местного
+    ])
+    moment = datetime.datetime(2026, 9, 16, 1, 0, tzinfo=local_tz)
+    main = crm.accounts(moment=moment)[0]
+    assert main["today"] == 2
 
 
 def test_account_without_session_file_reads_unknown(data_root):

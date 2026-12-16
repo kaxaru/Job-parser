@@ -9,10 +9,25 @@ import urllib.request
 from pathlib import Path
 
 from ..domain import Vacancy
+from .base import FactSummary, ids_digest
 
 BATCH = 2000
 # таблицы, которые чистим перед полным перезаливом (факт + витрины)
 _TRUNCATE = ("hh.vacancies", "hh.skill_demand", "hh.salary_by_exp", "hh.source_stats")
+# Сводка факта: те же агрегаты, что у PG/MSSQL, но идиомами ClickHouse.
+SUMMARY_SQL = """
+SELECT count() AS rows,
+       countIf(salary_min_rub IS NOT NULL AND salary_max_rub IS NOT NULL) AS with_salary_rub,
+       ifNull(sumIf(salary_min_rub,
+                    salary_min_rub IS NOT NULL AND salary_max_rub IS NOT NULL), 0)
+           AS salary_min_rub_sum,
+       ifNull(sumIf(salary_max_rub,
+                    salary_min_rub IS NOT NULL AND salary_max_rub IS NOT NULL), 0)
+           AS salary_max_rub_sum,
+       countIf(is_remote = 1) AS remote_count
+FROM hh.vacancies
+FORMAT JSONEachRow
+"""
 
 
 class ClickHouseWarehouse:
@@ -93,3 +108,21 @@ class ClickHouseWarehouse:
 
     def count(self) -> int:
         return int(self._post("SELECT count() FROM hh.vacancies").strip())
+
+    def summary(self) -> FactSummary:
+        """Сводка факта из БД: count + агрегаты + sha256 набора id."""
+        # Чужой HTTP-ответ — внешняя граница: json.loads отдаёт Any, поля приводим здесь.
+        row = json.loads(self._post(SUMMARY_SQL).strip())
+        ids = [
+            str(json.loads(line)["id"])
+            for line in self._post("SELECT id FROM hh.vacancies FORMAT JSONEachRow").splitlines()
+            if line.strip()
+        ]
+        return FactSummary(
+            rows=int(row["rows"]),
+            ids_sha256=ids_digest(ids),
+            with_salary_rub=int(row["with_salary_rub"]),
+            salary_min_rub_sum=int(row["salary_min_rub_sum"]),
+            salary_max_rub_sum=int(row["salary_max_rub_sum"]),
+            remote_count=int(row["remote_count"]),
+        )

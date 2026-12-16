@@ -21,6 +21,7 @@ from hrwork.config import (
     CITIES,
     CONCURRENCY,
     HH_ENRICH_BATCH_MULT,
+    HH_ENRICH_CONCURRENCY,
     HH_ENRICH_STOP_AFTER_EMPTY,
     MAX_PAGES,
     PAGE_DELAY,
@@ -47,6 +48,7 @@ class HhCfg:
     backoff_start: float = 1.0
     backoff_max: float = 20.0
     enrich_log_every: int = 500    # прогресс-лог enrich: раз в N обработанных карточек
+    enrich_concurrency: int = HH_ENRICH_CONCURRENCY   # одновременных карточек (не поиска)
     enrich_stop_after_empty: int = HH_ENRICH_STOP_AFTER_EMPTY   # 0 -> без предохранителя
 
 
@@ -302,10 +304,19 @@ class HHHtmlClient:
         self.enrich_error = None
         done = 0
         empty_streak = 0
-        batch = CONCURRENCY * HH_ENRICH_BATCH_MULT
+        batch = CFG.enrich_concurrency * HH_ENRICH_BATCH_MULT
+        # Карточки идут своим, более узким семафором: веер поиска (HH_CONCURRENCY) на них
+        # не переносится. 15.12.2026 40 одновременных /vacancy/<id> получили HTML без
+        # HH-Lux-InitialState, и предохранитель остановил enrich на первой пачке.
+        enrich_sem = asyncio.Semaphore(CFG.enrich_concurrency)
+
+        async def _enrich_one(rec: VacancyRecord) -> bool:
+            async with enrich_sem:
+                return await self._enrich(rec)
+
         for i in range(0, len(todo), batch):
             chunk = todo[i:i + batch]
-            results = await asyncio.gather(*(self._enrich(r) for r in chunk))
+            results = await asyncio.gather(*(_enrich_one(r) for r in chunk))
             empty_streak = 0 if any(results) else empty_streak + len(chunk)
             done += len(chunk)
             if done % CFG.enrich_log_every < batch:

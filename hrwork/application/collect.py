@@ -22,11 +22,13 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import chain
 from typing import Any
 
+from hrwork.application import vacancy_history
 from hrwork.config import (
     COLLECT_MIN_RATIO,
     COLLECT_SANITY_MIN,
@@ -146,7 +148,11 @@ def prior_source_counts(prev_records: Sequence[VacancyRecord]) -> Counter[str]:
         return Counter(stored)
     log.info('В meta нет pre-dedup объёмов источников — гейт сравнивает с post-dedup кешем '
              '(порог мягче заявленного); база запишется по итогам этого прогона.')
-    return Counter(r.vacancy.source for r in prev_records)
+    counts: Counter[str] = Counter(r.vacancy.source for r in prev_records)
+    for record in prev_records:
+        if record.copies:
+            counts.update(c.vacancy.source for c in record.copies)
+    return counts
 
 
 def _run_prior_counts(report: Mapping[str, Any]) -> Counter[str] | None:
@@ -251,7 +257,9 @@ def _merge_fresh(runs: Sequence[_SourceRun]) -> list[VacancyRecord]:
             if record.id in seen:
                 continue
             seen.add(record.id)
-            merged.append(record)
+            # Инкрементальный адаптер может вернуть запись старого кеша. Источники
+            # копий отчитываются отдельно: не переносим за ними вчерашние публикации.
+            merged.append(replace(record, copies=()) if record.copies else record)
     return merged
 
 
@@ -300,6 +308,60 @@ def _make_report(*, records: list[VacancyRecord], sources: dict[str, SourceOutco
         cache_before=cache_before)
 
 
+def description_stats(records: Sequence[VacancyRecord]) -> dict[str, Any]:
+    """Реальная полнота описаний среди записей среза: есть ли непустой `description_html`.
+
+    Считается по фактическим данным, а не по флагу `enriched` из отчёта: флаг означает
+    «полное описание дозагружено» (у hirify/talanto ложный tldr-html даёт `enriched=False`),
+    и подменять им наличие описания в сохранённых записях нельзя. Оба показателя остаются
+    раздельными: `enriched` — в отчёте источника, `described` — здесь, в истории прогона.
+    """
+    total_by_src: Counter[str] = Counter()
+    described_by_src: Counter[str] = Counter()
+    for record in records:
+        source = record.vacancy.source
+        total_by_src[source] += 1
+        if record.description_html and record.description_html.strip():
+            described_by_src[source] += 1
+    return {
+        'total': len(records),
+        'described': sum(described_by_src.values()),
+        'by_source': {
+            source: {'total': total_by_src[source], 'described': described_by_src[source]}
+            for source in total_by_src
+        },
+    }
+
+
+def _record_history(report: CollectReport, fresh: Sequence[VacancyRecord]) -> None:
+    """Дописать фактически собранные вакансии в историю изменений (IDEA.5).
+
+    `fresh` — записи, которые порталы отдали СЕЙЧАС (до кросс-портального дедупа).
+    Перенесённые из прошлого кеша записи просевшего источника сюда не попадают: перенос —
+    не появление, и `last_seen` он двигать не должен. Так же и с исчезновением: вывод
+    «вакансии больше нет» достоверен только для источника, отдавшего НЕПУСТОЙ срез без
+    ошибок (`ok`). У деградировавшего, упавшего и пустого среза отсутствие вакансии — не
+    доказательство, иначе сбой портала выглядел бы массовым исчезновением.
+
+    История — наблюдаемость, а не путь данных: сбой её записи не отменяет уже сохранённый
+    кеш (как и история прогонов в `run_status.save_collect_run`)."""
+    reliable = [name for name, outcome in report.sources.items()
+                if outcome.status == OK and outcome.fresh > 0]
+    try:
+        stats = vacancy_history.record_run(
+            [record.vacancy for record in fresh], at=report.finished_at,
+            absent_evidence_sources=reliable)
+    except Exception as e:                  # файл истории не должен ронять сбор
+        log.warning('История вакансий не записана: {}', e)
+        return
+    if stats is None:                       # повреждённый файл: уже ERROR в модуле, не трогаем
+        return
+    log.info('История вакансий: {} записей, +{} новых, {} исчезло, {} вернулось, '
+             '{} переопубликовано, изменений зарплаты {}, требований {}',
+             stats['total'], stats['new'], stats['gone'], stats['back'],
+             stats['republished'], stats['salary'], stats['requirements'])
+
+
 def _cache_before() -> dict[str, Any]:
     """Состояние кеша ДО прогона: когда собирался и сколько записей было.
 
@@ -323,7 +385,8 @@ async def run_collect(force: bool = False) -> CollectReport:
         report = _make_report(
             records=records, sources={}, status=RUN_SKIPPED, saved=False, degraded=(),
             force=force, started_at=started_at, cache_before=cache_before)
-        run_status.save_collect_run(report.to_dict())
+        run_status.save_collect_run(report.to_dict(),
+                                    description=description_stats(report.records))
         return report
 
     proxies = _proxies()
@@ -360,7 +423,8 @@ async def run_collect(force: bool = False) -> CollectReport:
                               [n for n in prior_by_src if n not in enabled]),
             status=RUN_FAILED, saved=False, degraded=collapsed, force=force,
             started_at=started_at, cache_before=cache_before)
-        run_status.save_collect_run(report.to_dict())
+        run_status.save_collect_run(report.to_dict(),
+                                    description=description_stats(report.records))
         return report
 
     # Мягкий гейт: просевшему источнику возвращаем его же прошлые записи. Дубли по id
@@ -369,11 +433,13 @@ async def run_collect(force: bool = False) -> CollectReport:
     seen = {r.id for r in merged}
     carried_by_src: Counter[str] = Counter()
     for name in collapsed:
-        for record in prev_records:
+        # У просевшего портала публикация могла быть копией у здорового источника.
+        copies = (copy for previous in prev_records for copy in previous.copies)
+        for record in chain(prev_records, copies):
             if record.vacancy.source != name or record.id in seen:
                 continue
             seen.add(record.id)
-            merged.append(record)
+            merged.append(replace(record, copies=()) if record.copies else record)
             carried_by_src[name] += 1
         log.error('Источник {}: {} << {} (< {:.0%}) — вероятен блок/сбой; переношу его '
                   'прошлые записи ({}), остальные источники сохраняются. Повтор при реальном '
@@ -383,8 +449,13 @@ async def run_collect(force: bool = False) -> CollectReport:
     # Кросс-портальный дедуп — строго ПОСЛЕ подсчёта здоровья источников: гейт меряет
     # «портал отдал привычный объём?», и подсовывать ему уже прореженные счётчики нельзя.
     pre_dedup_by_source: Counter[str] = Counter(r.vacancy.source for r in merged)
-    items, dropped = dedup_cross_source(merged, SOURCES)
+    by_winner: dict[str, list[VacancyRecord]] = defaultdict(list)
+    items, dropped = dedup_cross_source(
+        merged, SOURCES, on_copy=lambda winner, copy: by_winner[winner.id].append(copy))
     if dropped:
+        for item in items:
+            if item.id in by_winner:
+                item.copies = tuple(by_winner[item.id])
         log.info('Дедуп между порталами: снято {} копий ({}) — осталось {}',
                  sum(dropped.values()),
                  ', '.join(f'{k}: {v}' for k, v in dropped.most_common()), len(items))
@@ -407,5 +478,7 @@ async def run_collect(force: bool = False) -> CollectReport:
         status=RUN_DEGRADED if collapsed or any(r.error is not None for r in runs) else RUN_OK,
         saved=True, degraded=collapsed, force=force,
         started_at=started_at, cache_before=cache_before)
-    run_status.save_collect_run(report.to_dict())
+    _record_history(report, fresh)
+    run_status.save_collect_run(report.to_dict(),
+                                description=description_stats(report.records))
     return report

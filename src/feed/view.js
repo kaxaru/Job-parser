@@ -6,7 +6,13 @@ import { loadDescriptions } from './marks.js';
 import {ageColor, cardPaint, chatAgeLabel, employmentLabel, esc, filterVacancies, fmtSalMulti, hashId, isBotInterview, isFrozenChat, matchColor, matchInk, portalSite,
   SCHED_LABELS, STATUS_BTNS, safeUrl, statusInfo, tagClr, tagInk,
 } from './model.js';
-import { resumeMatch } from './resume.js';
+import { resumeExplain, resumeMatch } from './resume.js';
+
+/* Именованные интервалы (P2.6): одно число на назначение, а не литерал в месте вызова.
+   Значения — действующие, менять их без замера нельзя. */
+const THEME_ANIM_MS = 360;            /* снятие временного класса переливки темы */
+const COPY_FEEDBACK_MS = 1600;        /* «✓ Скопировано» держится на кнопке */
+const CARD_PREFETCH_ROOT_MARGIN = '800px';   /* догрузка карточек заранее, до низа */
 
 /* Аккаунты hh.ru (RFC-004): код -> метка, и сколько их всего. Наполняется из /api/accounts
    (main.js::setAccounts). При одном аккаунте метку на карточке не рисуем — старый вид. */
@@ -43,7 +49,7 @@ export function runThemeTransition(swap, origin) {
   if (reduce || !document.startViewTransition) {
     root.classList.add('theme-anim');
     swap();
-    setTimeout(() => root.classList.remove('theme-anim'), 360);
+    setTimeout(() => root.classList.remove('theme-anim'), THEME_ANIM_MS);
     return;
   }
   const r = origin?.getBoundingClientRect?.();
@@ -79,14 +85,93 @@ function tagsHTML(techs, limit) {
   }).join('');
 }
 
-function matchBadge(v) {
+/* Бейдж совпадения. В карточке это кнопка раскрытия расчёта (`aria-expanded`,
+   `aria-controls`), в модалке — прежняя плашка-подсказка. Экспорт — ради теста разметки. */
+export function matchBadge(v, expandable = false) {
   const m = resumeMatch(v);
   /* Множитель роли показываем ЯВНО: без него бейдж необъясним — вакансия с сильным стеком
      может стоять внизу только потому, что это Data Eng, куда владелец профиля не идёт. */
   const title = `Совпадение с резюме ${m.pct}% — стек ${m.stack}/60 · опыт ${m.exp}/25`
     + ` · удалёнка ${m.remote}/15 · язык ×${m.lang} · роль ×${m.role}`;
-  return `<span class="match-badge" style="background:${matchColor(m.pct)};color:${matchInk(m.pct)}"
-    title="${esc(title)}">${m.pct}%</span>`;
+  const style = `background:${matchColor(m.pct)};color:${matchInk(m.pct)}`;
+  if (!expandable) {
+    return `<span class="match-badge" style="${style}" title="${esc(title)}">${m.pct}%</span>`;
+  }
+  const key = esc(encodeURIComponent(String(v.id)));
+  const label = `Совпадение с резюме ${m.pct}% — раскрыть или скрыть расчёт`;
+  return `<button type="button" class="match-badge match-badge-btn" id="match-badge-${key}"`
+    + ` style="${style}" aria-expanded="false" aria-controls="match-explain-${key}"`
+    + ` aria-label="${esc(label)}" title="${esc(title)}">${m.pct}%</button>`;
+}
+
+/* Пустая оболочка панели расчёта: содержимое собирается только при первом раскрытии,
+   чтобы разметка десятков тысяч карточек не тащила объяснение для каждой. */
+function matchExplainPanel(v) {
+  const key = esc(encodeURIComponent(String(v.id)));
+  return `<div class="match-explain" id="match-explain-${key}"`
+    + ` role="region" aria-labelledby="match-badge-${key}" hidden></div>`;
+}
+
+/* Разметка раскрытия — из того же `resumeExplain`, что и бейдж/сортировка. Все имена
+   (навыки, роль, язык, грейд) приходят из данных вакансии и экранируются. */
+export function matchExplainHTML(v) {
+  const e = resumeExplain(v);
+  const one = n => String(Math.round(n * 10) / 10);
+  const matched = e.matched.map(({ tech, weight }) => {
+    const ink = tagInk(tagClr(tech)[0], _paper);
+    const w = weight === 1 ? '' : `<span class="match-weight"> ×${weight}</span>`;
+    return `<span class="tag match-hit" style="color:${ink}">${esc(tech)}${w}</span>`;
+  }).join(' ');
+  const gaps = e.gaps.map(t => `<span class="tag match-gap">${esc(t)}</span>`).join(' ');
+  const none = '<span class="insight-note">нет</span>';
+  const stackNote = e.matched.length || e.gaps.length
+    ? `Покрыто требований ${Math.round(e.covered * 100)}% · ядро ${e.coreHits} из ${e.coreSat}`
+    : 'стек вакансии не назван';
+
+  const source = e.langSource === 'title' ? 'в названии'
+    : e.langSource === 'techs' ? 'в стеке' : '';
+  const sourceNote = source ? ` <span class="insight-note">(${source})</span>` : '';
+  let lang;
+  if (e.langOutcome === 'own') {
+    lang = `<span class="insight-good">свой язык: ${e.langOwn.map(esc).join(', ')}</span>${sourceNote}`;
+  } else if (e.langOutcome === 'foreign') {
+    lang = `<span class="insight-warning">чужой язык: ${e.langFound.map(esc).join(', ')}</span>${sourceNote}`;
+  } else {
+    lang = '<span class="insight-note">язык не назван — нейтральный множитель</span>';
+  }
+  const role = e.roleKnown
+    ? esc(e.roleName || 'не указана')
+    : `${esc(e.roleName || 'не указана')} <span class="insight-note">— вне профиля, нейтральный множитель</span>`;
+  const expLabel = esc(v.exp || v.exp_id || 'не указан');
+  const exp = e.expKnown
+    ? expLabel
+    : `${expLabel} <span class="insight-note">— нейтральный множитель</span>`;
+
+  return `<p class="insight-note match-explain-formula">(стек ${one(e.stackRaw)}`
+    + ` + опыт ${one(e.expRaw)} + удалёнка ${e.remote}) × язык ${e.lang} × роль ${e.role}`
+    + ` ≈ ${e.pct}%</p>`
+    + '<div class="insight-grid match-explain-grid">'
+    + '<div class="match-explain-block">'
+    + '<p class="match-explain-line"><span class="match-explain-label">Стек</span>'
+    + ` <strong>${one(e.stackRaw)}/60</strong>`
+    + ` <span class="insight-note">${stackNote}</span></p>`
+    + `<p class="match-explain-line"><span class="match-explain-label">Совпало</span>`
+    + ` <span class="tags match-explain-tags">${matched || none}</span></p>`
+    + `<p class="match-explain-line"><span class="match-explain-label">Пробелы</span>`
+    + ` <span class="tags match-explain-tags">${gaps || none}</span></p>`
+    + '</div>'
+    + '<div class="match-explain-block">'
+    + `<p class="match-explain-line"><span class="match-explain-label">Язык</span>`
+    + ` <strong>×${e.lang}</strong> ${lang}</p>`
+    + `<p class="match-explain-line"><span class="match-explain-label">Роль</span>`
+    + ` <strong>×${e.role}</strong> ${role}</p>`
+    + `<p class="match-explain-line"><span class="match-explain-label">Опыт</span>`
+    + ` <strong>${one(e.expRaw)}/25</strong> ${exp}</p>`
+    + `<p class="match-explain-line"><span class="match-explain-label">Удалёнка</span>`
+    + ` <strong>${e.remote}/15</strong>`
+    + ` <span class="insight-note">${e.remote ? 'удалённая работа' : 'не удалённая'}</span></p>`
+    + '</div>'
+    + '</div>';
 }
 
 /* Бейджи CRM: реальный статус отклика с HH (приоритет над ручной пометкой) + «форма».
@@ -98,6 +183,10 @@ export function statusBadge(v) {
   if (v._synthetic) {                         /* отклик на вакансию, выпавшую из выдачи — данных мало */
     out += '<span class="status-badge" style="background:#6b7280"'
          + ' title="Вакансия выпала из выдачи; сохранён отклик и чат">👻 вне выдачи</span>';
+  }
+  if (v._new) {
+    out += '<span class="status-badge" style="background:#2D7D6E"'
+         + ' title="Впервые замечена после прошлого визита; перенос из кеша новой не считается">🆕 новое</span>';
   }
   const st = statusInfo(v);
   if (st) {
@@ -208,7 +297,10 @@ function cardHTML(v) {
      onclick="event.stopPropagation()">${esc(v.name)}</a>
   <div class="card-sub">${sub} ${freshBadge(v)}</div>
   <div class="card-status">${statusBadge(v)}</div>
-  <div class="card-sal"><span>${sal}</span>${matchBadge(v)}</div>
+  ${v._duplicate ? `<div><button class="hdr-btn duplicate-badge" data-overview="duplicates"
+    data-id="${esc(v.id)}" aria-haspopup="dialog">Сравнить публикации · ${v._duplicate.ids.length}</button></div>` : ''}
+  <div class="card-sal"><span>${sal}</span>${matchBadge(v, true)}</div>
+  ${matchExplainPanel(v)}
   <div class="card-foot">${STATUS_BTNS_HTML}</div>
 </div>`;
 }
@@ -235,7 +327,6 @@ let _rendered = 0;
 let _marks = {};
 let _sentinel = null;
 let _io = null;
-
 /* Подсветка статусов чанка сразу после вставки в DOM. Правило «ручная отметка против
    CRM-статуса» — одно на весь фронт: model.js::cardPaint (его же зовёт main.js::setStatus),
    поэтому клик ✓/✕ и рендер не могут разойтись. */
@@ -296,11 +387,28 @@ export function render(state) {
   } else {
     _io = new IntersectionObserver(
       entries => { if (entries.some(e => e.isIntersecting)) renderChunk(); },
-      { rootMargin: '800px' },               /* догружать заранее, до достижения низа */
+      { rootMargin: CARD_PREFETCH_ROOT_MARGIN },   /* догружать заранее, до достижения низа */
     );
   }
   _io.observe(sentinel);
   renderChunk();                             /* первый чанк — синхронно, мгновенный first paint */
+}
+
+/* ── Раскрытие «почему такой процент» в карточке (IDEA.3) ──
+   Экспортируется для делегации из main.js: клик по `.match-badge-btn` в карточке зовёт
+   `toggleMatchPanel(btn, card, V_MAP[id])`. Содержимое панели собирается при ПЕРВОМ
+   открытии и переиспользуется при повторных: массовая сортировка 34k вакансий считает
+   только короткую запись, объяснение строится по клику один раз. */
+export function toggleMatchPanel(btn, card, v) {
+  const panel = card.querySelector('.match-explain');
+  if (!panel || !v) return;
+  const open = btn.getAttribute('aria-expanded') !== 'true';
+  if (open && panel.dataset.filled !== '1') {
+    panel.innerHTML = matchExplainHTML(v);
+    panel.dataset.filled = '1';
+  }
+  panel.hidden = !open;
+  btn.setAttribute('aria-expanded', String(open));
 }
 
 /* Точечно подсветить статус карточки без полного ре-рендера: цвет тела + активная кнопка ✓/✕.
@@ -421,6 +529,10 @@ export function showModal(v) {
       <a class="modal-title" href="${safeUrl(v.url)}" target="_blank" rel="noopener noreferrer">${esc(v.name)}</a>
       <div class="modal-meta">${sub}</div>
       <div class="modal-sal"><span>${sal}</span>${matchBadge(v)}</div>
+      ${_serverMode ? `<div class="insight-actions modal-tools">
+        <button class="hdr-btn" data-overview="history" data-id="${esc(v.id)}">История вакансии</button>
+        <button class="hdr-btn" data-overview="kanban" data-id="${esc(v.id)}">На доску собеседований</button>
+      </div>` : ''}
     </div>
     <div class="modal-body">
       <div class="cover" id="m-cover"></div>
@@ -507,7 +619,7 @@ function copyCover() {
   const btn = document.getElementById('cover-copy');
   const orig = btn.textContent;
   btn.textContent = ok ? '✓ Скопировано' : '⚠ Выдели и Ctrl+C';
-  setTimeout(() => { btn.textContent = orig; }, 1600);
+  setTimeout(() => { btn.textContent = orig; }, COPY_FEEDBACK_MS);
 }
 
 function renderDesc(v) {

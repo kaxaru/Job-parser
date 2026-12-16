@@ -18,7 +18,8 @@
 находку 63. Инвариант стережёт test_profile_isolation.py.
 """
 import importlib.util
-from collections.abc import Callable
+import json
+from collections.abc import Callable, Iterator
 from types import ModuleType
 from typing import Any
 
@@ -84,26 +85,71 @@ def _cached_defaults(module: ModuleType) -> dict[str, Any]:
 
 @pytest.fixture(scope="session")
 def _account_isolation_dir(tmp_path_factory: pytest.TempPathFactory) -> Any:
-    """Один каталог на прогон: `tmp_path` на каждый из ~2800 тестов утраивал время на Windows.
-    Общий каталог безопасен — `hh_state.json` в нём нет, поэтому личность не сверяется и пин
-    не пишется; тесты самой сверки подкладывают свои пути."""
-    return tmp_path_factory.mktemp("account-isolation")
+    """Герметичная ПОДТВЕРЖДЁННАЯ сессия на весь прогон: `_hi` и совпадающий с ним пин.
+
+    R2-P0.3: без `_hi` сверка личности больше не пропускает прогон, поэтому «файла нет»
+    превратило бы каждый тест, дошедший до `verify_session`, в остановку по неизвестной
+    личности. `tmp_path` на каждый из ~2800 тестов утраивал время на Windows, поэтому
+    каталог один; тесты самой сверки подкладывают свои пути и файлы."""
+    from hrwork.application.apply import account_session, session
+    root = tmp_path_factory.mktemp("account-isolation")
+    state_dir = root / "state"
+    state_dir.mkdir()
+    state_file = state_dir / session.STATE_FILE.name
+    state_file.write_text(json.dumps({"cookies": [
+        {"name": account_session.USER_ID_COOKIE, "value": "test-account-user", "domain": ".hh.ru"},
+    ]}), encoding="utf-8")
+    pin = account_session.identity_from_state(state_file)
+    assert pin is not None
+    (state_dir / account_session.IDENTITY_FILE_NAME).write_text(
+        json.dumps({"identity": pin, "pinned_at": "2026-12-16T00:00:00"}), encoding="utf-8")
+    return root
+
+
+@pytest.fixture
+def isolated_attempts(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Все записи попыток и сверки дневной квоты только в каталог теста."""
+    from hrwork.application.apply.runtime import attempts, quota
+    from hrwork.infrastructure.storage import followup
+
+    monkeypatch.setattr(attempts, "ATTEMPTS_FILE", tmp_path / "apply_attempts.json")
+    monkeypatch.setattr(quota, "QUOTA_FILE", tmp_path / "apply_quota.json")
+    monkeypatch.setattr(quota, "ACCOUNT_DIR", tmp_path)
+    monkeypatch.setattr(followup, "APPLIED_LOG_FILE", tmp_path / "applied_log.jsonl")
+    monkeypatch.setattr(followup, "PENDING_FILE", tmp_path / "apply_pending.json")
+
+
+@pytest.fixture(autouse=True)
+def _reset_store_instance_overrides() -> Iterator[None]:
+    """Не тащить monkeypatch-атрибуты `ApplicationStore` в следующий тест.
+
+    `monkeypatch.setattr(store, "log_applied", ...)` на синглтоне запоминает bound-метод
+    класса и при teardown кладёт его обратно как instance-атрибут. Тогда тест, который
+    подменяет метод на КЛАССЕ (например, проверка отката квитанции), не видит подмену:
+    instance-атрибут имеет приоритет. Чистим перед каждым тестом; сами тесты по-прежнему
+    получают чистый фасад."""
+    from hrwork.application.apply.runtime.store import store
+    for name in tuple(vars(store)):
+        delattr(store, name)
+    yield
 
 
 @pytest.fixture(autouse=True)
 def _isolate_account_session(_account_isolation_dir: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Растяжка RFC-004: сверка личности сессии читает `hh_state.json` и при первом входе
-    ПИШЕТ пин в `data/account_identity.json`. Тест, дошедший до браузерного прогона или синка
-    на заглушках, иначе закрепил бы в реальных данных личность из чужой сессии — и следующий
-    боевой прогон остановился бы на «не тот пользователь». Импорт внутри фикстуры: см.
-    докстринг модуля."""
+    """Растяжка RFC-004: сверка личности читает `hh_state.json` и пишет пин. Тест, дошедший
+    до браузерного прогона или синка на заглушках, иначе закрепил бы в реальных данных
+    личность из чужой сессии — и следующий боевой прогон остановился бы на «не тот
+    пользователь». Здесь подкладывается герметичная подтверждённая сессия из
+    `_account_isolation_dir`. Импорт внутри фикстуры: см. докстринг модуля."""
     from hrwork.application.apply import account_session, session, taken
     root = _account_isolation_dir
+    state_dir = root / "state"
     # журналы и очереди других аккаунтов (taken.py) — тоже не из реального data/accounts/
     monkeypatch.setattr(taken, "DATA_ROOT", root)
-    monkeypatch.setattr(session, "STATE_FILE", root / "hh_state.json")
-    monkeypatch.setattr(account_session, "IDENTITY_FILE", root / account_session.IDENTITY_FILE_NAME)
-    monkeypatch.setattr(account_session, "SESSION_STATUS_FILE", root / "session_status.json")
+    monkeypatch.setattr(session, "STATE_FILE", state_dir / session.STATE_FILE.name)
+    monkeypatch.setattr(account_session, "IDENTITY_FILE", state_dir / account_session.IDENTITY_FILE_NAME)
+    monkeypatch.setattr(account_session, "SESSION_STATUS_FILE",
+                        state_dir / account_session.SESSION_STATUS_FILE_NAME)
     monkeypatch.setattr(account_session, "DATA_ROOT", root)
 
 

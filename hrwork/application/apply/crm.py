@@ -43,10 +43,10 @@ def _pulse(rows: list[dict[str, Any]], folder: Path, now: datetime.datetime) -> 
     следующий слот."""
     stamps = [(str(r.get("id")), ts) for r in rows
               if (ts := quota.journal_ts(str(r.get("ts") or ""))) is not None]
-    today = now.astimezone().date()
+    today = quota.local_date(now)
     free_at = quota.window_free_at(rows, HH_APPLY_ROLLING_CAP, moment=now)
     return {
-        "today": len({vid for vid, ts in stamps if ts.astimezone().date() == today}),
+        "today": len({vid for vid, ts in stamps if quota.local_date(ts) == today}),
         "window24": quota.applied_in_window(rows, moment=now),
         "window_cap": HH_APPLY_ROLLING_CAP,
         "window_free_at": free_at.isoformat() if free_at else None,

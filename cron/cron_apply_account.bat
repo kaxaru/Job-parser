@@ -25,4 +25,11 @@ set "HR_ACCOUNT=%~1"
 set "LIMIT=%~2"
 if "%LIMIT%"=="" set "LIMIT=10"
 "%PY%" hh.py autoclick --apply-limit %LIMIT% --daily-cap 60 >> logs\cron_apply_%~1.log 2>&1
+set "APPLY_RC=%ERRORLEVEL%"
 "%PY%" hh.py autoclick --sync-status >> logs\cron_apply_%~1.log 2>&1
+set "SYNC_RC=%ERRORLEVEL%"
+rem Отклики — обязательный шаг, синк — последующий best-effort. Успешный синк не должен
+rem превращать упавший шаг откликов в зелёный прогон (P1.3); код синка виден, только если
+rem сам шаг откликов прошёл.
+if not "%APPLY_RC%"=="0" exit /b %APPLY_RC%
+exit /b %SYNC_RC%

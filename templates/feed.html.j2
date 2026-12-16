@@ -50,11 +50,17 @@
   <div class="acc-slot" id="acc-slot"></div>
   <span class="hdr-actions">
     <span id="sync-status" class="sync-status"></span>
+    <button class="hdr-btn" id="insights-open" aria-haspopup="dialog" aria-controls="insights" hidden>Обзор поиска</button>
     {% with toggle_class = "hdr-btn theme-toggle" %}{% include "theme-toggle.html.j2" %}{% endwith %}
     <button id="marks-export" class="hdr-btn" title="Скачать отметки в marks.json">💾 Экспорт</button>
     <label class="hdr-btn" title="Загрузить marks.json">📂 Импорт<input id="marks-import" type="file" accept="application/json" hidden></label>
   </span>
 </header>
+
+<!-- file://: статусы и чаты — снимок сборки, без /api/*. main.js показывает эту строку
+     только по протоколу file://; на сервере она скрыта. Молчаливый снимок основного
+     профиля выглядел бы как данные второго (R2-P2.3). -->
+<div id="offline-note" class="offline-note" role="status" hidden></div>
 
 <!-- Срез и полнота сбора. Разметка стоит здесь, а не создаётся из JS, чтобы место в потоке
      было зарезервировано: баннер зажигается через 5-минутный тик, и вставка узла на живой
@@ -78,11 +84,32 @@
   <input type="search" id="search-input" class="search-input"
          placeholder="🔍 напр. альфа-банк или python backend" autocomplete="off"
          aria-label="Поиск: вакансия или компания">
+  <button id="duplicate-toggle" class="hdr-btn" hidden aria-pressed="true"
+          title="Свернуть совпадения между порталами после применения фильтров">Группировать дубли</button>
   <span class="toolbar-spacer"></span>
   <button class="reset-btn" onclick="resetFilters()">Сбросить</button>
 </div>
 
 <div class="filter-bar" id="filter-bar">
+  <!-- Сохранённые наборы фильтров (IDEA.1): имя -> снимок всех фильтров в localStorage.
+       Работает и из file://, и на сервере; сохранение с тем же именем обновляет ровно
+       одну подборку, удаление — только выбранную. -->
+  <div class="filter-group preset-group">
+    <span class="filter-label">Подборка</span>
+    <div class="preset-row">
+      <select id="preset-sel" class="filter-select" aria-label="Сохранённые подборки">
+        <option value="">— выберите —</option>
+      </select>
+      <input id="preset-name" class="search-input preset-name" placeholder="название"
+             maxlength="40" autocomplete="off" aria-label="Название подборки">
+      <button class="sched-btn" id="preset-save"
+              title="Сохранить текущие фильтры; подборка с тем же именем обновится">💾 Сохранить</button>
+      <button class="sched-btn" id="preset-delete"
+              title="Удалить выбранную подборку; остальные не затрагиваются">Удалить</button>
+    </div>
+    <span id="preset-status" class="preset-status" role="status"></span>
+  </div>
+
   <!-- Languages / Roles — ВЫПАДАШКИ-мультивыбор (решение владельца 24.09.2026): 14 и 18 пилюль
        занимали две строки панели. Пилюли те же (chip_grid, те же классы и id — фильтр их
        различает по классу), просто лежат в раскрывающемся теле. Подпись свёрнутого —
@@ -261,6 +288,18 @@
   </div>
   {% endif %}
 
+  <!-- IDEA.2: впервые замеченные после прошлого визита. Снимок id прошлого визита —
+       localStorage; перенос из кеша новой публикацией не считается. Группа скрыта, пока
+       новых нет, поэтому пустой чип не занимает строку. -->
+  <span id="seen-error" role="status" hidden>История визитов недоступна. Проверьте разрешения и свободное место в браузере.</span>
+  <div class="filter-group" id="new-group" hidden>
+    <span class="filter-label">Новинки</span>
+    <div class="sched-btns">
+      <button class="sched-btn" id="new-toggle"
+              title="Вакансии, впервые замеченные после прошлого визита. Перенесённые из кеша новой публикацией не считаются.">🆕 Новые с прошлого визита (<span id="new-count">0</span>)</button>
+    </div>
+  </div>
+
   <!-- Скрыть откликнутые: обратный режим к «Мои». Скрывает вакансии с записью в
        applied_log или ручной меткой «Отклик». Состояние сессионное и сбрасывается
        вместе с остальными фильтрами; в режиме «Мои» кнопка disabled, потому что там
@@ -276,6 +315,25 @@
 </div>
 
 <main id="cards" class="cards-grid" aria-label="Список вакансий"></main>
+
+<dialog id="insights" aria-labelledby="insights-title">
+  <div class="insight-heading">
+    <h2 id="insights-title">Обзор поиска</h2>
+    <button class="hdr-btn" id="insights-refresh">Обновить</button>
+    <button class="hdr-btn" id="insights-close" aria-label="Закрыть обзор">×</button>
+  </div>
+  <div class="insight-actions insight-nav" role="group" aria-label="Раздел обзора">
+    <button data-panel="health">Источники</button>
+    <button data-panel="review">Сверка откликов</button>
+    <button data-panel="analytics">Эффективность резюме</button>
+    <button data-panel="kanban">Собеседования</button>
+    <button data-panel="history">История вакансии</button>
+    <button data-panel="skills">Навыки</button>
+    <button data-panel="duplicates">Дубли</button>
+  </div>
+  <p id="insights-status" role="status"></p>
+  <div class="insight-body"></div>
+</dialog>
 
 <!-- Modal -->
 <div class="modal-overlay" id="modal-overlay">

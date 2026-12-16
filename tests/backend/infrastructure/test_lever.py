@@ -78,8 +78,8 @@ def test_lever_card_without_id_is_skipped():
 def test_lever_collect_normalizes_alive_boards(monkeypatch):
     captured = {}
 
-    async def fake_collect(boards, url_for, extract, *, source):
-        captured.update({"boards": boards, "source": source})
+    async def fake_collect(boards, url_for, extract, *, source, max_time):
+        captured.update({"boards": boards, "source": source, "max_time": max_time})
         return {"zoox": [_posting()]}
 
     monkeypatch.setattr(lever, "collect_boards", fake_collect)
@@ -89,3 +89,6 @@ def test_lever_collect_normalizes_alive_boards(monkeypatch):
     assert [r.vacancy.id for r in out] == ["lever_a1b2c3d4-lever"]
     assert captured["source"] == "lever"
     assert captured["boards"] == lever.LEVER_BOARDS
+    # P1.10: jobgether — 3916 карточек / ~47 МБ; на 120 с он не ответил, пропали
+    # 1354 свежие вакансии. У Lever свой, более длинный потолок.
+    assert captured["max_time"] == 180

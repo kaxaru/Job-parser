@@ -76,7 +76,7 @@ save(records) -> None
 **Своё у каждого аккаунта** (`config.py::ACCOUNT_DIR`: для `main` это `data/`, для остальных
 `data/accounts/<code>/`): `hh_state.json`, `browser_profile/`, `apply_quota.json`,
 `bump_state.json`, `applied_log.jsonl`, `response_status.json`, `chat_messages.json`,
-`form_vacancies.json`, `apply_pending.json`, `chat_replies.jsonl`, `account_identity.json`,
+`form_vacancies.json`, `apply_pending.json`, `apply_attempts.json`, `chat_replies.jsonl`, `account_identity.json`,
 `session_status.json`; у не-основного ещё `account.json` и `resume_profile.json` (у `main`
 профиль в корне репозитория).
 
@@ -278,14 +278,15 @@ weworkremotely, lever, smartrecruiters),
 
 **Пишет.** `marks.py::update_marks` — чтение, изменение и запись ЦЕЛИКОМ под `threading.Lock`
 и межпроцессной блокировкой `data/marks.json.lock`; фильтрация по allowlist +
-`atomic_write_json`. Это ЕДИНСТВЕННАЯ точка записи отметок: полная замена (`store.set_marks`)
-и домерж (`store.merge_marks`) идут через него же.
+`atomic_write_json`. Это ЕДИНСТВЕННАЯ точка записи отметок: патч ленты
+(`store.apply_marks`) и домерж (`store.merge_marks`) идут через него же.
 **Читает.** `marks.py::load_marks`, та же фильтрация.
 
-**Лента не стирает «откликнулись» (RFC-004).** `POST /api/marks` шлёт всю карту, загруженную
-раньше; `store.set_marks` подмешивает с диска отметки `applied`, про которые ленте сказать
-нечего, — их за это время мог записать крон, синк или другой аккаунт. Своё значение ленты
-побеждает. Цена: снять «откликнулись» из ленты нельзя — отклик к этому моменту уже был.
+**Лента шлёт патч, а не всю карту (R2-P1.7).** `POST /api/marks` содержит только изменения
+этой вкладки: новые значения (`set`) и явные снятия (`remove`). Полная карта из вкладки,
+загруженной раньше, затирала отказ, поставленный в соседней вкладке, — после reload он
+исчезал. Значения из `set` побеждают, снятие `rejected` удаляет метку, снятие `applied`
+игнорируется (RFC-004): отклик необратим, и потерянная метка обернулась бы повторным откликом.
 
 **Edge cases**
 
@@ -319,6 +320,9 @@ weworkremotely, lever, smartrecruiters),
 `via` — `cron` | `feed` | `hh` (`ApplyChannel`). `employer` фиксируется в момент отклика —
 вакансия уйдёт из выдачи, а воронка (`funnel.py`) работодателя не потеряет; в старых
 записях поля нет (и наивный `ts` без зоны — читается как локальная зона машины).
+`ts` разбирает общий `runtime/quota.py::journal_ts`: кроме шести знаков доли секунды он
+принимает пять знаков из синка чатов, а календарные сутки в `journal_local_date` считаются
+по местной зоне, а не по префиксу строки.
 
 **Пишет.** `followup.py::append_applied` — **единственная неатомарная запись в проекте**,
 обычный `open("a")`. Строка журнала — VO `followup.py::JournalRow` (`store.log_applied(row)`
@@ -440,13 +444,15 @@ weworkremotely, lever, smartrecruiters),
 
 **Назначение.** Очередь «откликнуться» из ленты в крон, когда браузер занят.
 
-**Формат.** Список задач: `[{"id", "url", "name", "cover"}]`.
+**Формат.** Список задач с полями `id`, `url`, `name`, `cover`, `employer` и необязательным `processing`.
 
 **Пишет.** `followup.py::enqueue_pending` (идемпотентно, возвращает позицию).
-**Читает и снимает.** `followup.py::pop_pending_one` — FIFO **по одному**, чтобы
-подхватывать добавленное во время дренажа.
+**Читает и снимает.** `followup.py::claim_pending_one` ставит `processing`, не удаляя
+задание до результата. При рестарте владелец браузера забирает его повторно, но при
+существующей записи в журнале или резерве не кликает. `finish_pending` снимает задание,
+`requeue_pending` возвращает в конец при ошибке до отправки.
 
-**Блокировка.** Все три операции (`enqueue_pending`/`pop_pending_one`/`requeue_pending`) держат
+**Блокировка.** Все изменения очереди держат
 замок на весь цикл «прочитал -> изменил -> записал»: `threading.Lock` (сервер ленты
 многопоточный) плюс межпроцессный `file_lock` над `apply_pending.json.lock`
 (`followup.py::_pending_guard`, таймаут `PENDING_LOCK_TIMEOUT_S = 30 с`). Так закрыта гонка
@@ -455,6 +461,15 @@ weworkremotely, lever, smartrecruiters),
 писатель падает с ошибкой блокировки, а не пишет вслепую.
 
 ---
+
+### `apply_attempts.json` — незавершённые отклики аккаунта
+
+Ключ — id вакансии, `ts` — локальное время с часовым поясом до возможного клика.
+После подтверждения `receipt` содержит строку журнала, `target` — целевую суточную
+квоту, `drop_form` — нужно ли снять анкету. Пишет `attempts.py` атомарно, только
+под `autoclick.lock`. `ApplyBudget.open` завершает прерванную фиксацию по квитанции.
+Без квитанции повтор запрещён, сверка — по журналу после синка. Повреждённый файл
+не заменяется пустым: отправку нужно остановить до восстановления из копии.
 
 ### `autoclick.lock` — рантайм
 
@@ -559,14 +574,16 @@ marks и журнала. Основной вычитает его ЦЕЛИКОМ
 
 **Назначение.** Пин личности: `{"identity": "<16 hex>", "pinned_at": ISO}` — хеш куки `_hi`
 (id пользователя HH) из `hh_state.json`. Статус сессии для баннера ленты:
-`{"state": "ok"|"expired"|"foreign", "ts": ISO}` (`account_session.py::SessionState`).
+`{"state": "ok"|"expired"|"foreign"|"unknown", "ts": ISO}`
+(`account_session.py::SessionState`).
 
 **Пишет.** `account_session.py::identity_problem` — пин при первой сверке, если его нет;
 `::record_session` — статус после входа в браузерном прогоне (`expired` — когда сессии нет и
-войти сами не можем).
-**Читает.** Сверку зовут `autoclick.run`, `login`, `ApplyWorker._run` и
-`sync_statuses`: личность не совпала с пином ИЛИ совпала с пином другого аккаунта — прогон
-останавливается до откликов и до записи журнала.
+войти сами не можем; `unknown` — куки `_hi` нет, личность не подтверждена).
+**Читает.** Сверку зовут `autoclick.run`, `login`, `ApplyWorker._run`, `sync_statuses` и
+отправка автоответов в чат: личность не совпала с пином, совпала с пином другого аккаунта
+ИЛИ куки `_hi` нет — прогон останавливается до откликов, анкет, сообщений и до записи журнала.
+Без `_hi` пин не пишется, а `ok` не записывается (R2-P0.3).
 
 Состояние сессии показывает баннер ленты (`crm.py` читает `state` напрямую). Хелпер
 `account_session.py::session_alive` и `SESSION_ALIVE_HOURS` удалены 23.09.2026 как мёртвые
@@ -622,7 +639,8 @@ tldr-заглушки не должны блокировать будущую д
 отдельно, в `logs/`.
 
 Критично и **невосстановимо**: `marks.json`, `applied_log.jsonl`, `response_status.json`,
-`chat_messages.json`, `form_vacancies.json`. Журнал частично восстановим из чатов синком.
+`chat_messages.json`, `form_vacancies.json`, `apply_pending.json`, `apply_attempts.json`.
+Журнал частично восстановим из чатов синком.
 
 Остальное пересоздаётся: кеш — пересбором, рантайм — сам.
 

@@ -23,4 +23,5 @@ def test_labels_are_non_empty_and_distinct_per_code():
 def test_transport_codes_are_the_wire_strings_the_feed_already_knows():
     # литералы: их видит JS и по ним же отвечает server.py::_apply_post
     assert [t.code for t in TransportStatus] == [
-        "queued", "busy", "no-session", "taken", "error"]
+        "queued", "busy", "no-session", "taken", "error",
+        "pending", "running", "unknown"]

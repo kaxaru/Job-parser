@@ -12,10 +12,12 @@ import shutil
 import subprocess
 import time
 from html.parser import HTMLParser
+from itertools import chain
 from typing import Any
 
 from jinja2 import Environment, FileSystemLoader
 
+from hrwork.application.apply import crm
 from hrwork.application.apply.chat import chat, chat_class
 from hrwork.application.apply.forms.form_status import FormSweepStatus
 from hrwork.application.apply.outcome import APPLY_LABELS
@@ -39,6 +41,7 @@ from hrwork.config import (
     RESUME_ROLE_FIT,
     RESUME_STACK_TIERS,
     ROLE_PATTERNS,
+    SOURCES,
     STALE_CACHE_HOURS,
     TEMPLATE_DIR,
     TEXT,
@@ -48,9 +51,11 @@ from hrwork.domain.employment import Employment
 from hrwork.domain.parsing import has_remote, langs_in_title
 from hrwork.domain.salary import Salary
 from hrwork.domain.schedule import REMOTE_LIKE_CODES, Schedule
+from hrwork.domain.similarity import find_groups
 from hrwork.infrastructure.net import rates
 from hrwork.infrastructure.storage import (
     MARK_VALUES,
+    VacancyRecord,
     collected_at,
     read_json_or,
     vacancy_repository,
@@ -195,22 +200,67 @@ def _salary_fields(sal: Salary | None) -> dict[str, Any]:
             "currency": sal.currency or ""}
 
 
-def _last_hr_replies() -> dict[str, str]:
-    """{vacancyId: ts последнего ответа РАБОТОДАТЕЛЯ, написанного человеком}.
+def _last_hr_replies(chats: dict[str, Any] | None = None) -> dict[str, dict[str, str]]:
+    """{vacancyId: {account: ts последнего ЖИВОГО ответа работодателя}}.
 
     Сортировка «Свежие» смотрит на дату публикации вакансии, а не переписки, поэтому ответ
     HR по старой вакансии тонул в ленте и его можно было не заметить. Ботовые автоответы
     (`bot: true` — «ваш отклик зарегистрирован», ГигаРекрутёр) исключены: они приходят пачками
-    сразу после отклика и вытеснили бы живые ответы наверх."""
-    out: dict[str, str] = {}
-    for vid, rec in store.chat_messages().items():
-        ts = ""
-        for m in (rec or {}).get("messages") or []:
-            if not m.get("mine") and not m.get("bot") and (t := str(m.get("ts") or "")) > ts:
-                ts = t
-        if ts:
-            out[str(vid)] = ts
+    сразу после отклика и вытеснили бы живые ответы наверх.
+
+    Карта — ПО АККАУНТАМ (RFC-004): у вакансии с откликом от двух профилей ответы и их даты
+    разные, и испечённый `hr_ts` основного нельзя показывать под фильтром второго. Легаси-
+    запись без разбивки по аккаунтам относится к `main` (так выглядит старый кеш переписки)."""
+    out: dict[str, dict[str, str]] = {}
+    source: dict[str, Any] = store.chat_messages() if chats is None else chats
+    for vid, value in source.items():
+        if not isinstance(value, dict):
+            continue
+        # Новый формат crm.chat_messages: {vid: {account: {messages: [...]}}}; старый —
+        # плоская запись {messages: [...]}. Второй относим к основному аккаунту.
+        per = {"main": value} if ("messages" in value or "write" in value) else value
+        for account, rec in per.items():
+            if not isinstance(rec, dict):
+                continue
+            ts = ""
+            for m in rec.get("messages") or []:
+                if not m.get("mine") and not m.get("bot") and (t := str(m.get("ts") or "")) > ts:
+                    ts = t
+            if ts:
+                out.setdefault(str(vid), {})[str(account)] = ts
     return out
+
+
+def _duplicate_groups(records: list[VacancyRecord]) -> list[dict[str, list[str]]]:
+    """Копии из кеша и кандидаты по содержанию образуют непересекающиеся группы.
+
+    Запрещаем косвенную склейку разных объявлений одного портала: если он уже
+    представлен в обеих семьях точных копий, оставляем только точные связи.
+    """
+    exact = {r.id: r for r in records if r.copies}
+    groups: list[dict[str, list[str]]] = []
+    exact_reason = "Совпадают работодатель и название после нормализации"
+    candidates = find_groups(records, SOURCES)
+    # Для проверки конфликтов нужны источники только участников возможных склеек.
+    participants = {vid for group in candidates for vid in group.ids} if exact else set()
+    sources = {r.id: r.vacancy.source for r in records if r.id in participants} if participants else {}
+    for candidate in candidates:
+        ids = list(candidate.ids)
+        reasons = list(candidate.reasons)
+        if any(vid in exact for vid in ids):
+            copies = [c for vid in ids if vid in exact for c in exact[vid].copies]
+            portals = {sources[vid] for vid in ids}
+            portals.update(c.vacancy.source for c in copies)
+            if len(portals) != len(ids) + len(copies):
+                continue
+            ids.extend(c.id for c in copies)
+            reasons.append("В группе есть также копии с совпадающими названиями")
+            for vid in candidate.ids:
+                exact.pop(vid, None)
+        groups.append({"ids": ids, "reasons": reasons})
+    for vid, record in exact.items():
+        groups.append({"ids": [vid, *(c.id for c in record.copies)], "reasons": [exact_reason]})
+    return groups
 
 
 def build_feed() -> None:
@@ -222,19 +272,30 @@ def build_feed() -> None:
     # (feed.css/feed-data.js/feed.js) и в window.FEED_VERSION для marks.js::loadDescriptions.
     feed_version = int(time.time())
     vacancies = vacancy_repository().load()      # list[VacancyRecord]
-    statuses = store.statuses()                  # {vacancyId: employerState} из chat_data
+    groups = _duplicate_groups(vacancies)
+    copies = [copy for r in vacancies for copy in r.copies]
+    log.info("Дубли ленты: групп — {}, публикаций — {}, копий из кеша — {}",
+             len(groups), sum(len(g["ids"]) for g in groups), len(copies))
+    # Статусы и переписка — ПО АККАУНТАМ: у одной вакансии два профиля могут иметь РАЗНЫЕ
+    # исходы и разные даты ответа. Плоская карта основного показывала бы её данные под
+    # фильтром второго (R2-P2.3). `status`/`hr_ts` остаются для совместимости — это
+    # значения основного; `statusByAcct`/`hrByAcct` выбирает фронт по фильтру профиля.
+    statuses_by_acct = crm.statuses()            # {vid: {account: state}}
+    chats_by_acct = crm.chat_messages()          # {vid: {account: {messages: [...]}}}
+    statuses = {vid: states.get("main") or next(iter(states.values()), None)
+                for vid, states in statuses_by_acct.items()}
     forms = store.forms()                        # вакансии-опросники (нужна форма)
     # форма протухла (свип не нашёл полей / страница умерла) -> вакансия, скорее всего,
     # снята с публикации: карточка гасится серым (st-dead), как «не актуальна»
     dead_forms = {vid for vid, r in store.form_cache().items()
                   if (s := FormSweepStatus.from_code(r.get("status"))) and s.is_dead}
-    hr_replies = _last_hr_replies()               # {vacancyId: ts последнего ЖИВОГО ответа}
+    hr_replies = _last_hr_replies(chats_by_acct)  # {vid: {account: ts последнего ЖИВОГО ответа}}
     fx_rates = rates.get_rates()                  # курсы per-USD (суточный кеш)
 
     records = []          # лёгкие карточные поля (идут в feed-data.js)
     descs = {}            # id -> описание (идёт в feed-desc.js, грузится лениво)
     mids_rub: list[int] = []   # серединки вилок В РУБЛЯХ — только для верха ползунка
-    for rec in vacancies:
+    for rec in chain(vacancies, copies):
         v = rec.vacancy
         remote_any = v.is_remote() or has_remote(v.name + " " + rec.requirement)
         records.append({
@@ -269,12 +330,17 @@ def build_feed() -> None:
             "gap":      v.republish_gap_days(),
             "fresh":    v.fresh_class().code,      # строковый код для JS-ленты (view.js/model.js)
             "resp":     v.responses,
-            # CRM: реальный статус отклика (из chat_data) + признак формы-опросника
+            # CRM: реальный статус отклика (из chat_data) + признак формы-опросника.
+            # `status` — основной профиль (совместимость и выбор без фильтра), `statusByAcct`
+            # — исходы каждого профиля; фронт выбирает по фильтру (R2-P2.3).
             "status":   statuses.get(v.id),
+            "statusByAcct": statuses_by_acct.get(v.id) or None,
             "needs_form": v.id in forms,
             "form_dead": v.id in dead_forms,
-            # ts последнего живого ответа HR (пусто — ответа не было): сортировка «Ответы»
-            "hr_ts":    hr_replies.get(str(v.id), ""),
+            # ts последнего живого ответа HR (пусто — ответа не было): сортировка «Ответы».
+            # `hrByAcct` — то же по профилям; `hr_ts` — основной (совместимость).
+            "hr_ts":    hr_replies.get(str(v.id), {}).get("main", ""),
+            "hrByAcct": hr_replies.get(str(v.id)) or None,
             "source":   v.source,          # портал: hh / hirify / talanto / getmatch
         })
         # серединка вилки В РУБЛЯХ — только для шкалы ползунка (в карточку не едет:
@@ -310,7 +376,7 @@ def build_feed() -> None:
     # «Не-IT» спрашиваем У ДОМЕНА (`Role.is_it`), а не сравнением ярлыка-строки с литералом:
     # раньше стояло `r["role"] == "Не-IT"`, и переименование члена enum обнулило бы счётчик,
     # который видит человек (аудит 2026-09-22-quality.md, §3.2). Так же считает `analyzer.py`.
-    nonit   = sum(1 for rec in vacancies if not rec.vacancy.role.is_it)
+    nonit   = sum(1 for rec in chain(vacancies, copies) if not rec.vacancy.role.is_it)
     sources = sorted({r["source"] for r in records})   # порталы для чипов-фильтра
 
     env = Environment(loader=FileSystemLoader(str(TEMPLATE_DIR)), autoescape=True)
@@ -347,6 +413,7 @@ def build_feed() -> None:
     collect_report: dict[str, Any] = read_json_or(DATA_DIR / "collect_run.json", {})
     data_js = (
         f"const VACANCIES = {json.dumps(records, ensure_ascii=False)};\n"
+        f"const DUPLICATE_GROUPS_PY = {json.dumps(groups, ensure_ascii=False)};\n"
         f"const SAL_MAX = {sal_max};\n"
         f"const SAVED_MARKS = {json.dumps(marks, ensure_ascii=False)};\n"
         f"const FX_RATES = {json.dumps(fx_rates)};\n"                      # per-USD
@@ -435,7 +502,7 @@ def build_feed() -> None:
     log.info("feed-desc.js сохранён  ({:.1f} МБ, lazy)", len(desc_js.encode("utf-8")) / 1e6)
 
     # 5. HTML — лёгкий каркас: фильтры (server-side) + <script src> на данные
-    n_status = sum(1 for r in records if r["status"])
+    n_status = sum(1 for r in records if r["status"] or r["statusByAcct"])
     # чип «Формы»: живые+протухшие ПО ВЫДАЧЕ (не len(forms) — очередь содержит и выпавшие
     # из выдачи вакансии); формат совпадает с живым пересчётом refreshFormsChip (main.js)
     n_alive = sum(1 for r in records if r["needs_form"] and not r["form_dead"])
@@ -459,7 +526,7 @@ def build_feed() -> None:
         sal_max=sal_max,
         sal_step=SALARY_STEP,
         total_records=len(records),
-        has_status=bool(statuses) or bool(forms),
+        has_status=bool(statuses_by_acct) or bool(forms),
         n_forms=f"{n_alive}+{n_dead}⌛" if n_dead else str(n_alive),
         sources=sources,
     )

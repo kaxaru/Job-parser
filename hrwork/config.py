@@ -148,7 +148,7 @@ PORTAL_SITES = {
     # Подпись — имя платформы: она честно отвечает на вопрос «откуда это у нас».
     'greenhouse': 'greenhouse.io',
     'ashby':      'ashbyhq.com',
-    'devitjobs':  'devitjobs.uk',
+    'devitjobs':  'devitjobs.com',
     'habr':       'career.habr.com',
     'djinni':    'djinni.co',
     'weworkremotely': 'weworkremotely.com',
@@ -226,6 +226,13 @@ HIMALAYAS_MAX_PAGES = int(os.getenv('HIMALAYAS_MAX_PAGES', '5000'))
 # конца выдачи, — обход обрывался на 40 % и отчитывался как успешный (07.08.2026).
 HIMALAYAS_PAGE_CONCURRENCY = int(os.getenv('HIMALAYAS_PAGE_CONCURRENCY', '6'))
 HIMALAYAS_BATCH_PAUSE = float(os.getenv('HIMALAYAS_BATCH_PAUSE', '0.4'))   # сек между пачками
+# Пачка, целиком пустая при заявленном totalCount, — это троттлинг, а не конец выдачи:
+# 15.12.2026 обход встал на 289-й странице (5780 карточек из 123 503 заявленных), хотя
+# offset=5780 сразу после прогона отдавал данные. 3 перепроверки по 2-8 с не помогли,
+# потому что 6 страниц пачки упирались в лимит одновременно. После паузы пачка
+# перезапрашивается целиком; только исчерпав попытки, адаптер честно помечает срез неполным.
+HIMALAYAS_EMPTY_CHUNK_RETRIES = int(os.getenv('HIMALAYAS_EMPTY_CHUNK_RETRIES', '2'))
+HIMALAYAS_EMPTY_CHUNK_PAUSE = float(os.getenv('HIMALAYAS_EMPTY_CHUNK_PAUSE', '30'))
 # arbeitnow и himalayas — ОБЩИЕ job-борды, а не IT-порталы: замер 07.08.2026 дал 66 % и 63 %
 # не-IT (ритейл, продажи, логистика, медицина), причём доля ровная по всей глубине выдачи.
 # У профильных источников она 5–37 % (hirify 5, getmatch 9, talanto 28, hh 37), там фильтровать
@@ -261,7 +268,13 @@ JOBICY_INDUSTRIES = [i.strip() for i in os.getenv('JOBICY_INDUSTRIES', ','.join(
     '', 'engineering', 'dev', 'data-science', 'devops-sysadmin', 'business',
     'product', 'design', 'technical-support', 'management', 'finance-legal',
 ))).split(',') if i.strip() or i == '']
-HH_ENRICH_BATCH_MULT = int(os.getenv('HH_ENRICH_BATCH_MULT', '4'))          # batch = CONCURRENCY * MULT
+# Дозагрузка карточек — свой, более узкий потолок, чем поиск. 15.12.2026 при
+# HH_CONCURRENCY=40 первая же пачка из 160 карточек ушла 40 одновременными запросами,
+# HH ответил HTML без HH-Lux-InitialState на всех, и предохранитель остановил enrich после
+# 40 с (260 описаний из 18 147). Поиск выдерживает широкий веер, карточки — нет: они
+# дороже и чувствительнее к антиботу. `HH_ENRICH_BATCH_MULT` теперь умножает ЭТО значение.
+HH_ENRICH_CONCURRENCY = int(os.getenv('HH_ENRICH_CONCURRENCY', '5'))         # карточек одновременно
+HH_ENRICH_BATCH_MULT = int(os.getenv('HH_ENRICH_BATCH_MULT', '4'))          # batch = ENRICH_CONCURRENCY * MULT
 # 29.11.2026: сессия протухла -> карточка отдаёт DDoS-Guard без описания. Без предохранителя
 # 20k карточек × 5 попыток = ~45 минут впустую. После N подряд пустых ответов enrich
 # останавливается с ERROR, уже собранные описания сохраняются. 0 отключает предохранитель.
@@ -295,6 +308,10 @@ LEVER_BOARDS = [b.strip() for b in os.getenv('LEVER_BOARDS', ','.join((
     'palantir', 'zoox', 'toptal', 'policyme', 'payjoy', 'mainspringenergy', 'protolabs',
     'kpler', 'jobgether', 'braviantholdings', 'agicap', 'deleteme',
 ))).split(',') if b.strip()]
+# Свой потолок вместо ATS_MAX_TIME (120 с): борд jobgether — 3916 карточек и ~47 МБ JSON
+# (замер 16.12.2026, без нагрузки 12 с). На пике веерного сбора 120 с не хватило, и борд
+# помечался мёртвым — пропадали 1354 свежие вакансии. 180 с — запас, а не отключение таймаута.
+LEVER_MAX_TIME = int(os.getenv('LEVER_MAX_TIME', '180'))                     # сек на борд
 # SmartRecruiters — четвёртый ATS, но с пагинацией внутри борда. Идентификаторы
 # чувствительны к регистру (`ServiceNow`, не `servicenow`), поэтому список хранится как есть.
 # Проверены живыми 29.11.2026: ServiceNow 968, NielsenIQ 409, Mirantis 106,
@@ -337,9 +354,11 @@ ATS_MAX_TIME = int(os.getenv('ATS_MAX_TIME', '120'))                   # сек 
 # схлопнувшийся до десяти, обязан быть виден в логе, иначе усохший сбор выглядит успешным.
 # Тот же класс дефекта, что молчаливое усечение обхода у himalayas (07.08.2026).
 ATS_DEAD_BOARDS_WARN = float(os.getenv('ATS_DEAD_BOARDS_WARN', '0.3'))
-# devitjobs.uk — британская IT-доска. Вся выдача ОДНИМ запросом (2058 записей на 13.08.2026),
+# devitjobs.com — британская IT-доска. Вся выдача ОДНИМ запросом (2058 записей на 13.08.2026),
 # пагинации нет. Валюты в схеме нет вовсе — вилка годовая в фунтах, см. devitjobs.py::_salary.
-DEVITJOBS_URL = os.getenv('DEVITJOBS_URL', 'https://devitjobs.uk/api/jobsLight')
+# До 16.12.2026 здесь стоял devitjobs.uk: хост отдаёт HTML «Sign Up» (редирект на
+# app.jobcopilot.com), адаптер видел «битый JSON» и источник давал 0 четыре прогона подряд.
+DEVITJOBS_URL = os.getenv('DEVITJOBS_URL', 'https://devitjobs.com/api/jobsLight')
 # Свой таймаут вместо CURL_MAX_TIME (25 с): ответ ~4 МБ, в простое идёт 4-5 с, но запрос
 # стартует на пике веерного этапа 1 сбора и с 25 с падал (06-10.09.2026), см. devitjobs.py.
 DEVITJOBS_MAX_TIME = int(os.getenv('DEVITJOBS_MAX_TIME', '90'))              # сек на запрос

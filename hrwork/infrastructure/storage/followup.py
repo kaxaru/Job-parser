@@ -149,7 +149,7 @@ def load_applied_log(path: Path | None = None) -> list[dict[str, Any]]:
 _PENDING_LOCK = Lock()   # внутрипроцессный: сервер ленты — многопоточный (ThreadingHTTPServer)
 # Межпроцессная блокировка (аудит 22.09.2026, §1). Писателей ДВА ПРОЦЕССА: сервер ленты
 # (`server.py::_apply_post` -> `store.enqueue`) и владелец браузера
-# (`autoclick.py::_drain_pending` -> `pop_pending_one`/`requeue_pending`). Цепочка
+# (`autoclick.py::_drain_pending` -> `claim_pending_one`/`finish_pending`). Цепочка
 # «прочитал -> изменил -> записал» уходит под замок ЦЕЛИКОМ (образец — `marks.py::update_marks`):
 # под одной лишь записью клик, сделанный между чтением и записью, всё равно теряется. Гонка за
 # общий фиксированный tmp-файл `atomic_write_json` даёт битый JSON, а `read_json_or` отдаёт
@@ -199,35 +199,32 @@ def enqueue_pending(vid: str, url: str, name: str, cover: str, employer: str = "
         return len(items)
 
 
-def pop_pending_one() -> dict[str, Any] | None:
-    """Снять ПЕРВЫЙ элемент очереди (FIFO, под замком очереди). None — пусто. По одному, чтобы
-    подхватывать добавленные во время дренажа.
-
-    Снятие БЕЗВОЗВРАТНО: запись пропала с диска раньше, чем её обработали. Тот, кто её снял,
-    обязан либо довести обработку до конца, либо вернуть запись через `requeue_pending`
-    (см. `autoclick.py::_drain_pending`)."""
+def claim_pending_one() -> dict[str, Any] | None:
+    """Единственный потребитель под autoclick.lock подхватывает и прерванную обработку."""
     with _pending_guard():
         items = load_pending()
         if not items:
             return None
-        first = items.pop(0)
-        _save_pending(items)
+        first = items[0]
+        if not first.get("processing"):
+            first["processing"] = True
+            _save_pending(items)
         return first
 
 
-def requeue_pending(rec: dict[str, Any]) -> int:
-    """Вернуть в КОНЕЦ очереди запись, снятую `pop_pending_one`, но не обработанную.
-    Возвращает длину очереди; идемпотентно по id.
-
-    Отличие от `enqueue_pending` — кладём запись ЦЕЛИКОМ, а не пересобираем её из четырёх
-    полей: возврат не имеет права терять то, чего вызывающий не знает. В конец, а не в
-    начало, чтобы сбойная запись не блокировала остальную очередь; защиту от бесконечного
-    круга держит вызывающий (одна попытка на запись за прогон)."""
+def finish_pending(vid: str) -> None:
+    """Снять только обработанную запись, сохранив добавленные во время работы."""
     with _pending_guard():
-        items = load_pending()
-        if any(str(x.get("id")) == str(rec.get("id")) for x in items):
-            return len(items)                   # уже вернулась/добавлена — не дублируем
-        items.append(dict(rec))
+        _save_pending([r for r in load_pending() if str(r["id"]) != vid])
+
+
+def requeue_pending(rec: dict[str, Any]) -> int:
+    """Сбросить processing и перенести в конец без потери полей записи."""
+    with _pending_guard():
+        items = [r for r in load_pending() if str(r["id"]) != str(rec["id"])]
+        item = dict(rec)
+        item.pop("processing", None)
+        items.append(item)
         _save_pending(items)
         return len(items)
 

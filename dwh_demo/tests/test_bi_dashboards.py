@@ -37,6 +37,8 @@ class FakeMetabase:
         self.card_names: list[str] = []
         self.dashboard_titles: list[str] = []
         self.cards: list[tuple[int, str, str]] = []        # (db_id, sql, name)
+        self.sql_queries: list[str] = []                   # запросы списков значений фильтров
+        self.parameters: list = []                         # параметры дашборда (фильтры)
         self.connection_ids: dict[tuple[str, str], int] = {}
 
     def find_database(self, name, engine):
@@ -54,6 +56,7 @@ class FakeMetabase:
         return len(self.card_names)
 
     def run_sql(self, db_id, sql):
+        self.sql_queries.append(sql)
         return []
 
     def upsert_dashboard(self, title):
@@ -61,6 +64,7 @@ class FakeMetabase:
         return 100
 
     def set_dashboard(self, d_id, dashcards, parameters=None):
+        self.parameters.append(parameters)
         return None
 
 
@@ -192,6 +196,52 @@ def test_comparison_cards_send_each_dialect_to_its_own_connection():
             assert not any(m in sql for m in ("core.", "mart.")), name
         else:
             pytest.fail(f"{name}: неизвестное подключение {db_id}")
+
+
+def test_overview_city_top_keeps_vacancies_without_city_in_the_same_bucket():
+    """Обзор рынка группирует города тем же бакетом, что `mart.city_stats`.
+
+    INNER JOIN терял вакансии без локации ДО ограничения топ-15, и сумма `vacancies`
+    по карточке не сходилась со `source_stats`. Бакет обязан быть подписан доменной
+    константой, а не NULL-строкой: иначе он неотличим от выпавших записей.
+    """
+    client = FakeMetabase()
+    REGISTRY["overview"]().build(client)
+    card_name = "Города (топ-15): вакансии, з/п, «Удалённо или гибрид» · ₽ (пересчёт по курсу)"
+    sql = next(sql for _, sql, name in client.cards if name == card_name)
+    assert "FROM core.vacancies v LEFT JOIN core.cities c ON c.id=v.city_id" in sql
+    assert f"{NO_CITY_LABEL}') AS city" in sql
+    assert f"GROUP BY coalesce(c.name, '{NO_CITY_LABEL}')" in sql
+
+
+def test_overview_city_top_is_deterministic_on_equal_counts():
+    """На равных `vacancies` 15-я строка не должна выбираться произвольно."""
+    client = FakeMetabase()
+    REGISTRY["overview"]().build(client)
+    sql = next(sql for _, sql, name in client.cards
+               if name.startswith("Города (топ-15):"))
+    assert "ORDER BY vacancies DESC, city LIMIT 15" in sql
+
+
+def test_overview_city_filter_uses_the_same_no_city_bucket():
+    """Фильтр Город обязан доставать бакет «не указана», а не только строки с `c.name`."""
+    client = FakeMetabase()
+    REGISTRY["overview"]().build(client)
+    total_sql = next(sql for _, sql, name in client.cards if name == "Всего вакансий")
+    assert f"coalesce(c.name, '{NO_CITY_LABEL}') = {{{{city}}}}" in total_sql
+
+
+def test_overview_city_filter_lists_the_whole_distribution_and_the_no_city_bucket():
+    """Список фильтра — распределение до топ-15 карточки, а бакет доступен всегда."""
+    client = FakeMetabase()
+    REGISTRY["overview"]().build(client)
+    assert len(client.sql_queries) == 1
+    query = client.sql_queries[0]
+    assert "LEFT JOIN core.cities c ON c.id=v.city_id" in query
+    assert f"GROUP BY coalesce(c.name, '{NO_CITY_LABEL}')" in query
+    assert "ORDER BY count(*) DESC, city LIMIT 40" in query
+    city_param = next(p for p in client.parameters[0] if p["id"] == "p_city")
+    assert city_param["values_source_config"]["values"][-1] == NO_CITY_LABEL
 
 
 def test_city_cards_select_the_same_row_set():

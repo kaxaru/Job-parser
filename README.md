@@ -2,11 +2,12 @@
 
 [![CI](https://github.com/kaxaru/Job-parser/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/kaxaru/Job-parser/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-3278%20py%20%2B%20360%20js-success)](docs/testing.md)
+[![Tests](https://img.shields.io/badge/tests-3742%20py%20%2B%20523%20js-success)](docs/testing.md)
+[![Changelog](https://img.shields.io/badge/changelog-2026--12--16-blue)](CHANGELOG.md)
 [![Ruff](https://img.shields.io/badge/lint-ruff%20%2B%20biome%20%2B%20mypy%20strict-informational)](ruff.toml)
 
 Агрегатор IT-вакансий из **16 источников** (hh.ru, hirify.me, talanto.work, getmatch.ru,
-arbeitnow.com, himalayas.app, web3.career, jobicy.com, devitjobs.uk, career.habr.com,
+arbeitnow.com, himalayas.app, web3.career, jobicy.com, devitjobs.com, career.habr.com,
 djinni.co, weworkremotely.com, lever.co, smartrecruiters.com плюс job-борды работодателей
 на greenhouse.io и ashbyhq.com): сбор -> аналитика -> интерактивный дашборд и лента-CRM
 с фильтрами под резюме и автооткликами через Playwright.
@@ -51,7 +52,13 @@ ETL (Ports & Adapters) в три хранилища **PostgreSQL / ClickHouse / 
   воронка автоотказов. CSV плюс интерактивные вкладки Plotly.
 - **Лента-CRM** — все вакансии карточками: фильтр «по резюме», бейдж совпадения, реальный
   статус отклика с HH (отказ / приглашение / интервью), сопроводительные письма, поиск,
-  режим «Мои отклики за период».
+  режим «Мои отклики за период». Нажатие на процент раскрывает расчёт и пробелы в навыках.
+  **Сравнить публикации** показывает, почему вакансии с разных порталов попали в одну
+  группу, и ссылки на оригиналы. Ошибочные совпадения можно разделить.
+- **Обзор поиска** — в шапке ленты под `hh.py serve`: состояние источников и профилей,
+  ручная сверка неподтверждённых попыток без повторной отправки, сравнение результатов
+  резюме, анализ навыков, история вакансий и доска собеседований. Из открытой вакансии
+  можно сразу перейти к её истории или добавить её на доску.
 - **Классификация переписки** — кто ответил: человек, шаблонная рассылка или бот; фильтр
   «ждут ответа». Практический эффект — из 600 чатов остаётся 23 реальных дела.
 - **Автоотклики** — по расписанию, с дневным лимитом и трёхуровневым отбором кандидатов.
@@ -253,6 +260,7 @@ tier1 — `core` и удалёнка, tier2 — `core_wide` и удалёнка,
 - [`testing.md`](docs/testing.md) — тесты, pre-commit, критерии приёмки
 - [`nfr.md`](docs/nfr.md) — нефункциональные требования
 - [`backlog.md`](docs/backlog.md) — открытые задачи и порядок работ
+- [`CHANGELOG.md`](CHANGELOG.md) — что добавилось и что исправлено по релизам
 
 Локальные каталоги, в `.gitignore` и в клоне отсутствуют: `docs/audits/` — отчёты аудитов
 (в незакрытых перечислены ещё не починенные дефекты, публиковать такое нельзя);
@@ -275,7 +283,7 @@ hr_work/
 ├─ src/feed/             MVVM ES-модули фронта (esbuild -> data/feed.js)
 ├─ templates/            Jinja: feed и dashboard (.j2)
 ├─ tests/                backend/ (pytest) + integration/ (сокет/FS) + feed/ (node:test)
-├─ tools/                check_venv (гейт pre-commit) · make_screenshots
+├─ tools/                venv_python/check_venv (pre-commit через .venv3) · mypy_dwh · make_screenshots
 ├─ cron/                 обёртки для планировщика Windows
 ├─ observability/        Loki + Promtail + Grafana для крон-логов
 ├─ dwh_demo/             портфолио-подпроект (свой README, ruff, тесты)

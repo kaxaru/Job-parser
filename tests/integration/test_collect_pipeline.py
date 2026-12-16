@@ -7,12 +7,13 @@
 """
 import asyncio
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
 import hh
-from hrwork.application import collect
+from hrwork.application import collect, vacancy_history
 from hrwork.domain.parsing import build_vacancy
 from hrwork.domain.schedule import Schedule
 from hrwork.infrastructure.storage import (
@@ -57,6 +58,8 @@ def pipeline(tmp_path, monkeypatch):
     monkeypatch.setattr(files, "META_FILE", meta)
     monkeypatch.setattr(files, "SOURCES", ["fake"])
     monkeypatch.setattr(run_status, "COLLECT_RUN_FILE", tmp_path / "collect_run.json")
+    # История изменений вакансий (IDEA.5) — тоже в tmp_path, не в живом data/.
+    monkeypatch.setattr(vacancy_history, "HISTORY_FILE", tmp_path / "vacancy_history.json")
     # Коллектор — `hrwork/application/collect.py` (hh.py — тонкая обёртка над ним).
     # Репозиторий подменяется на ФАБРИКЕ: она объявлена единственной точкой создания.
     monkeypatch.setattr(collect, "SOURCES", ["fake"])
@@ -80,6 +83,38 @@ def test_collect_persists_real_repository_and_meta(pipeline):
     assert (meta["count"], meta["sources"], meta["pre_dedup_by_source"]) == (
         1, ["fake"], {"fake": 1})
     assert isinstance(meta["collected_at"], (int, float))
+
+
+def test_original_link_survives_dedup_and_source_outage_but_not_real_removal(pipeline):
+    primary, secondary = FakeSource(), FakeSource()
+    primary.name, secondary.name = "hh", "habr"
+    portals = {"hh": primary, "habr": secondary}
+    mp = pipeline.monkeypatch
+    mp.setattr(collect, "SOURCES", ["hh", "habr"])
+    mp.setattr(files, "SOURCES", ["hh", "habr"])
+    mp.setattr(collect, "get_source", lambda name, proxies=(): portals[name])
+    mp.setattr(collect, "COLLECT_SANITY_MIN", 1)
+    mp.setattr(collect.storage, "cache_valid", lambda force: False)
+    main = _record("123")
+    alt = _record("habr_9")
+    primary.records = [replace(main, vacancy=replace(main.vacancy, source="hh"))]
+    secondary.records = [replace(alt, vacancy=replace(alt.vacancy, source="habr"))]
+    repo = JsonVacancyRepository(pipeline.raw)
+
+    asyncio.run(collect.run_collect())
+    saved = repo.load()
+    assert [r.id for r in saved] == ["123"]
+    assert [(r.id, r.url) for r in saved[0].copies] == [("habr_9", "https://example.test/habr_9")]
+
+    primary.records = saved
+    secondary.records = []
+    report = asyncio.run(collect.run_collect())
+    assert report.sources["habr"].carried == 1
+    assert [r.id for r in repo.load()[0].copies] == ["habr_9"]
+
+    secondary.records = [replace(alt, vacancy=replace(alt.vacancy, id="habr_10", source="habr", name="QA"))]
+    asyncio.run(collect.run_collect())
+    assert [(r.id, len(r.copies)) for r in repo.load()] == [("123", 0), ("habr_10", 0)]
 
 
 def test_sanity_gate_carries_previous_snapshot_of_degraded_source(pipeline):

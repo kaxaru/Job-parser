@@ -159,6 +159,9 @@ export const APPLY_LABELS = (typeof APPLY_LABELS_PY !== 'undefined' && APPLY_LAB
   busy: '⏳ занято — идёт крон-отклик, попробуйте через пару минут',
   'no-session': '⚠ нет сессии — hh.py autoclick --login',
   taken: '🚫 вакансию уже взял другой аккаунт', error: '⚠ ошибка',
+  pending: '⏳ в очереди воркера — отклик ещё не отправлен',
+  running: '⏳ отклик выполняется — результат ещё неизвестен',
+  unknown: '⚠ исход неизвестен — повтор не отправит второй отклик',
 };
 
 /* Подпись формы для карточки: «ТК РФ/РБ · Самозанятый». Пусто, если форма в тексте
@@ -333,7 +336,7 @@ const PORTAL_SITES = (typeof PORTAL_SITES_PY !== 'undefined' && PORTAL_SITES_PY)
   hh: 'hh.ru', hirify: 'hirify.me', talanto: 'talanto.work', getmatch: 'getmatch.ru',
   arbeitnow: 'arbeitnow.com', himalayas: 'himalayas.app', web3: 'web3.career',
   jobicy: 'jobicy.com',
-  greenhouse: 'greenhouse.io', ashby: 'ashbyhq.com', devitjobs: 'devitjobs.uk',
+  greenhouse: 'greenhouse.io', ashby: 'ashbyhq.com', devitjobs: 'devitjobs.com',
   habr: 'career.habr.com', djinni: 'djinni.co', weworkremotely: 'weworkremotely.com',
   lever: 'lever.co', smartrecruiters: 'smartrecruiters.com',
 };
@@ -557,6 +560,17 @@ export function effectiveChat(byAcct, filterSet) {
   if (!codes.length) return null;
   const pick = codes.includes('main') ? 'main' : codes.sort()[0];
   return byAcct[pick] || null;
+}
+
+/* Эффективное время ЖИВОГО ответа HR под фильтром профиля (RFC-004). Испечённый `hr_ts`
+   собирается из чатов, а у вакансии с откликом от двух профилей ответы и их даты разные.
+   Под фильтром берём только выбранный профиль; без фильтра — основной (носитель ленты),
+   как `effectiveChat`; нет основного — первый по коду. `byAcct` — {account: ts}. */
+export function effectiveHr(byAcct, filterSet) {
+  const codes = poolKeys(byAcct, filterSet);
+  if (!codes.length) return '';
+  const pick = codes.includes('main') ? 'main' : codes.sort()[0];
+  return byAcct[pick] || '';
 }
 
 /* Статистика откликов по аккаунтам и меткам (RFC-004): для сводки в ленте. Чистая.
@@ -810,6 +824,59 @@ export function isHideAppliedOn(f = {}) {
   return !!f.hideApplied && (f.status || 'all') !== 'mine';
 }
 
+/* ── Сохранённые наборы фильтров (IDEA.1) ─────────────────────────────────────────────
+   Снимок — только JSON-совместимые значения: Set уходит массивом, чтобы подборка пережила
+   `localStorage` и перезапуск. `v` — версия схемы: старый снимок без неё не применяем,
+   иначе тихо восстановили бы чужие/битые поля. */
+const FILTER_SET_KEYS = ['langs', 'roles', 'exps', 'emps', 'countries', 'accountFilter'];
+const FILTER_LIST_KEYS = ['displayCurs', 'search'];
+const FILTER_BOOL_KEYS = ['showNonIt', 'hideApplied', 'cityExact', 'matchSort', 'resumeOnly', 'newOnly'];
+const FILTER_NUM_KEYS = ['minSal', 'maxSal', 'salMax'];
+const FILTER_STR_KEYS = ['city', 'schedule', 'status', 'source', 'dateFrom', 'dateTo', 'sort', 'chatFilter'];
+
+export function snapshotFilters(f = {}) {
+  const out = { v: 1 };
+  for (const k of FILTER_SET_KEYS) out[k] = [...(f[k] || [])].map(String);
+  for (const k of FILTER_LIST_KEYS) out[k] = [...(f[k] || [])].map(String);
+  for (const k of FILTER_NUM_KEYS) out[k] = Number(f[k]) || 0;
+  for (const k of FILTER_BOOL_KEYS) out[k] = !!f[k];
+  for (const k of FILTER_STR_KEYS) out[k] = String(f[k] ?? '');
+  return out;
+}
+
+/* Снимок -> patch Store. Возвращает null, если схема/тип поля не те, а не «примерно
+   восстановленный» набор: подборка с потерянным полем молча показала бы не ту выдачу. */
+export function filtersFromSnapshot(raw) {
+  if (!raw || typeof raw !== 'object' || raw.v !== 1) return null;
+  const out = {};
+  for (const k of FILTER_SET_KEYS) {
+    if (raw[k] === undefined) { out[k] = new Set(); continue; }
+    if (!Array.isArray(raw[k])) return null;
+    out[k] = new Set(raw[k].map(String));
+  }
+  for (const k of FILTER_LIST_KEYS) {
+    if (raw[k] === undefined) { out[k] = []; continue; }
+    if (!Array.isArray(raw[k])) return null;
+    out[k] = raw[k].map(String);
+  }
+  for (const k of FILTER_NUM_KEYS) {
+    if (raw[k] === undefined) continue;
+    if (typeof raw[k] !== 'number' || !Number.isFinite(raw[k])) return null;
+    out[k] = raw[k];
+  }
+  for (const k of FILTER_BOOL_KEYS) {
+    if (raw[k] === undefined) { out[k] = false; continue; }
+    if (typeof raw[k] !== 'boolean') return null;
+    out[k] = raw[k];
+  }
+  for (const k of FILTER_STR_KEYS) {
+    if (raw[k] === undefined) { out[k] = ''; continue; }
+    if (typeof raw[k] !== 'string') return null;
+    out[k] = raw[k];
+  }
+  return out;
+}
+
 /* Сколько ГРУПП фильтров сейчас отклонено от значения по умолчанию. Нужен свёрнутой панели:
    иначе легко забыть, что выдача урезана невидимыми фильтрами. Считаются именно группы, а не
    отдельные пилюли — «три языка» это один активный фильтр. Сортировка, валюта показа и
@@ -822,6 +889,7 @@ export function countActiveFilters(f = {}) {
     size(f.exps) > 0,
     size(f.emps) > 0,
     size(f.countries) > 0,
+    !!f.newOnly,
     !!(f.city || '').trim(),
     !!(f.search || []).length,
     (f.schedule || 'all') !== 'all',
@@ -900,6 +968,12 @@ export function filterVacancies(vacancies, f) {
   const salDir = f.sort === 'desc' ? -1 : f.sort === 'asc' ? 1 : 0;
   const salCmp = emptyLast(midOf, (x, y) => salDir * (x - y));
 
+  /* Выбираем представителя из прошедших фильтры, а не из всей группы:
+     иначе при выборе младшего портала пользователь не видел бы его вакансий.
+     В CRM отдельные публикации — отдельные дела: такие записи не сворачиваем. */
+  const group = f.groupDuplicates && f.source === 'all' && f.status === 'all'
+    && !f.chatFilter && !isAccountFilterOn(f);
+  const representatives = group ? new Map() : null;
   const filtered = vacancies.filter(v => {
     /* карточки-«призраки» (отклик на выпавшую из выдачи вакансию): в общем списке скрыты,
        но показываем в чат-фильтрах — по ним висят живые чаты, на которые надо ответить.
@@ -928,6 +1002,10 @@ export function filterVacancies(vacancies, f) {
       const hay = (`${v.name} ${v.employer || ''}`).toLowerCase();
       if (!f.search.every(t => hay.includes(t))) return false;
     }
+    /* «Новые с прошлого визита» (IDEA.2): флаг ставит bootstrap по снимку прошлого
+       визита из localStorage; перенесённые из кеша записи были в прошлом снимке и сюда
+       не попадают. Призракам `_new` не ставится вовсе. */
+    if (f.newOnly && !v._new) return false;
     if (f.resumeOnly && !matchesResume(v)) return false;
     /* Совпадение (matchSort/resumeOnly): гост-вакансии (>60 дней, переопубликованные) —
        мёртвые, не должны светиться как высокий матч. Отсеиваем их из режима совпадения. */
@@ -983,8 +1061,30 @@ export function filterVacancies(vacancies, f) {
     /* 'contact' — рекрутёр оставил телефон/телеграм в переписке (независимо от needs_reply:
        контакт ценен и после нашего ответа) */
     if (f.chatFilter === 'contact' && !v.chat?.contact) return false;
+    if (representatives && v._duplicate) {
+      const { ids } = v._duplicate;
+      const key = ids[0];
+      const previous = representatives.get(key);
+      if (v.applied || v.status || v.chat || v.needs_form || f.marks?.[v.id]) {
+        representatives.set(key, null); // все участники с собственным статусом останутся видимы
+      } else if (previous === undefined || (previous && ids.indexOf(v.id) < ids.indexOf(previous.id))) {
+        representatives.set(key, v);
+      }
+    }
     return true;
   });
+
+  if (representatives?.size) {
+    let kept = 0;
+    for (const v of filtered) {
+      if (v._duplicate) {
+        const chosen = representatives.get(v._duplicate.ids[0]);
+        if (chosen ? chosen !== v : !(v.applied || v.status || v.chat || v.needs_form || f.marks?.[v.id])) continue;
+      }
+      filtered[kept++] = v;
+    }
+    filtered.length = kept;
+  }
 
   /* Сортировка по дате появления вакансии (age = дней с создания; без даты -> в конец).
      date_new — свежие первыми (малый age), date_old — старые первыми. Самостоятельный ключ. */

@@ -25,7 +25,7 @@ from functools import partial
 from typing import Any
 from urllib.parse import quote
 
-from hrwork.config import LEVER_BOARDS, log
+from hrwork.config import LEVER_BOARDS, LEVER_MAX_TIME, log
 from hrwork.domain.experience import Experience
 from hrwork.domain.models import REMOTE_CITY
 from hrwork.domain.parsing import build_vacancy
@@ -145,7 +145,8 @@ class LeverSource(Source):
         pass                                     # ключа и прокси не нужно — публичный API
 
     async def collect(self) -> list[VacancyRecord]:
-        alive = await collect_boards(LEVER_BOARDS, board_url, bare_list, source=SOURCE)
+        alive = await collect_boards(LEVER_BOARDS, board_url, bare_list, source=SOURCE,
+                                     max_time=LEVER_MAX_TIME)
         if not alive:
             return []
 

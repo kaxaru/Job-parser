@@ -19,6 +19,9 @@ QUOTA_FILE = ACCOUNT_DIR / "apply_quota.json"    # {"date": "YYYY-MM-DD", "count
 DAILY_CAP_DEFAULT = HH_DAILY_APPLY_CAP           # потолок откликов в сутки (лимит HH, config)
 ROLLING_WINDOW_H = 24    # длина окна, для которого задан HH_APPLY_ROLLING_CAP
 _WRITE_LOCK = Lock()   # read-modify-write не рвётся между потоками одного процесса
+# Локальная зона машины. Хранится константой, чтобы календарные сутки журнала считались
+# одинаково в квоте, CRM и воронке; тесты подменяют её, а не часовой пояс процесса.
+_LOCAL_TZ = datetime.datetime.now().astimezone().tzinfo
 
 # `ts` журнала приходит в двух формах, и обе надо разбирать: наши записи — 6 знаков доли
 # секунды и локальное смещение, а дожурналенные синком из чатов — ПЯТЬ знаков и +03:00
@@ -43,7 +46,29 @@ def journal_ts(raw: str) -> datetime.datetime | None:
                                             f"{'+00:00' if tz == 'Z' else tz}")
     except ValueError:
         return None
-    return ts if ts.tzinfo is not None else ts.astimezone()
+    return ts if ts.tzinfo is not None else ts.replace(tzinfo=_LOCAL_TZ)
+
+
+def local_date(moment: datetime.datetime, *, tz: datetime.tzinfo | None = None) -> datetime.date:
+    """Календарная дата момента в локальной зоне машины (или в явно заданной `tz`).
+
+    Общая точка для «сегодня» в квоте, CRM и синке: журнал смешивает наши метки (+04:00)
+    и метки HH (+03:00), поэтому сутки нельзя брать срезом ISO-строки. Наивный момент
+    трактуется как локальное время — так же, как `journal_ts`."""
+    zone = tz if tz is not None else _LOCAL_TZ
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=zone)
+    return moment.astimezone(zone).date()
+
+
+def journal_local_date(raw: str, *, tz: datetime.tzinfo | None = None) -> datetime.date | None:
+    """Календарная дата `ts` журнала в локальной зоне; None — метка не разбирается.
+
+    `ts` из чатов HH приходит с ПЯТЬЮ знаками доли секунды (`...21.85756+03:00`) и смещением
+    +03:00, наши записи — шесть знаков и +04:00. Разбор один (`journal_ts`), поэтому отклик
+    в 23:30 по HH-времени попадает в СЛЕДУЮЩИЕ местные сутки, а не в предыдущие."""
+    ts = journal_ts(raw)
+    return None if ts is None else local_date(ts, tz=tz)
 
 
 def applied_in_window(rows: list[Any], *, hours: int = ROLLING_WINDOW_H,
@@ -90,7 +115,7 @@ def window_free_at(rows: list[Any], cap: int, *, hours: int = ROLLING_WINDOW_H,
 
 
 def _today() -> str:
-    return datetime.date.today().isoformat()
+    return local_date(datetime.datetime.now(datetime.timezone.utc)).isoformat()
 
 
 def _load_quota() -> dict[str, Any]:

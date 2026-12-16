@@ -8,8 +8,11 @@ import pytest
 from hrwork.application.apply import browser
 from hrwork.application.apply.forms import forms
 from hrwork.application.apply.forms.form_read import FieldType, FormExtract, FormField
+from hrwork.application.apply.outcome import ApplyOutcome
 from hrwork.application.apply.runtime import lock
 from hrwork.config import log
+
+pytestmark = pytest.mark.usefixtures("isolated_attempts")
 
 # Ожидаемые селекторы — ДАННЫЕ ТЕСТА из спеки (data-qa формы отклика HH), а не ссылки на
 # константы реализации (аудит 22.09.2026, §6): тест со ссылкой повторит реализацию и разрешит
@@ -273,12 +276,12 @@ def test_try_autofill_complete_submits(monkeypatch):
                         _extract([_fld(FieldType.RADIO, ("Да", "Нет"), ("y", "n"))]))
     monkeypatch.setattr(forms, "_resolve", lambda f, ctx, sal=None, vac="": ("Нет", None))
     page = _RecPage()                                         # маркер подтверждения на месте
-    assert forms.try_autofill(page, SimpleNamespace(id="1", name="X")) is True
+    assert forms.try_autofill(page, SimpleNamespace(id="1", name="X")) is ApplyOutcome.APPLIED
     assert RESPONSE_SUBMIT in page.clicks                     # «Откликнуться» нажат
 
 
 def test_try_autofill_unconfirmed_is_not_applied(monkeypatch):
-    # клик был, но «Вы откликнулись» НЕ появилось -> False (не метим applied, остаётся в очереди)
+    # Клик был: оставляем резерв, не метим applied.
     _stub_ctx(monkeypatch)
     monkeypatch.setattr(forms, "_load_vac_ctx", lambda: {})
     monkeypatch.setattr(forms.form_read, "extract_form",
@@ -286,7 +289,7 @@ def test_try_autofill_unconfirmed_is_not_applied(monkeypatch):
     monkeypatch.setattr(forms, "_resolve", lambda f, ctx, sal=None, vac="": ("Нет", None))
     # HH НЕ подтвердил: маркер не появляется ни на одном опросе общего ожидания
     assert forms.try_autofill(_RecPage(confirm_after=None),
-                              SimpleNamespace(id="1", name="X")) is False
+                              SimpleNamespace(id="1", name="X")) is ApplyOutcome.UNCONFIRMED
 
 
 def test_try_autofill_polls_for_late_confirmation(monkeypatch):
@@ -299,7 +302,7 @@ def test_try_autofill_polls_for_late_confirmation(monkeypatch):
     monkeypatch.setattr(forms, "_resolve", lambda f, ctx, sal=None, vac="": ("Нет", None))
     # подтверждение появляется только на третьем опросе общего ожидания (`polls`), а не мгновенно
     assert forms.try_autofill(_RecPage(confirm_after=2),
-                              SimpleNamespace(id="1", name="X")) is True
+                              SimpleNamespace(id="1", name="X")) is ApplyOutcome.APPLIED
 
 
 def test_try_autofill_gap_never_submits(monkeypatch):
@@ -308,7 +311,7 @@ def test_try_autofill_gap_never_submits(monkeypatch):
     monkeypatch.setattr(forms.form_read, "extract_form", _extract([_fld(FieldType.TEXTAREA)]))
     monkeypatch.setattr(forms, "_resolve", lambda f, ctx, sal=None, vac="": (None, None))
     page = _RecPage()
-    assert forms.try_autofill(page, SimpleNamespace(id="1", name="X")) is False
+    assert forms.try_autofill(page, SimpleNamespace(id="1", name="X")) is ApplyOutcome.FORM
     assert RESPONSE_SUBMIT not in page.clicks                 # пробел -> вакансия в очередь, НЕ шлём
 
 
@@ -316,7 +319,7 @@ def test_try_autofill_empty_extraction_never_submits(monkeypatch):
     _stub_ctx(monkeypatch)
     monkeypatch.setattr(forms.form_read, "extract_form", _extract([]))
     page = _RecPage()
-    assert forms.try_autofill(page, SimpleNamespace(id="1", name="X")) is False
+    assert forms.try_autofill(page, SimpleNamespace(id="1", name="X")) is ApplyOutcome.FORM
     assert page.clicks == []                                  # непонятную форму не трогаем
 
 
@@ -330,7 +333,7 @@ def test_incompletely_read_form_never_submits(monkeypatch):
                         _extract([_fld(FieldType.RADIO, ("Да", "Нет"), ("y", "n"))], missed=1))
     monkeypatch.setattr(forms, "_resolve", lambda f, ctx, sal=None, vac="": ("Нет", None))
     page = _RecPage()
-    assert forms.try_autofill(page, SimpleNamespace(id="1", name="X")) is False
+    assert forms.try_autofill(page, SimpleNamespace(id="1", name="X")) is ApplyOutcome.FORM
     assert page.clicks == []                     # ни одного клика: даже заполнять не начинаем
 
 
@@ -513,7 +516,8 @@ def _stub_browser(monkeypatch, autofill_result: bool):
     monkeypatch.setattr(browser, "_goto", lambda *_a: True)
     monkeypatch.setattr(browser, "is_captcha", lambda *_a: False)
     monkeypatch.setattr(forms, "_open_form", lambda *_a: None)
-    monkeypatch.setattr(forms, "try_autofill", lambda *a, **k: autofill_result)
+    outcome = ApplyOutcome.APPLIED if autofill_result else ApplyOutcome.FORM
+    monkeypatch.setattr(forms, "try_autofill", lambda *a, **k: outcome)
     monkeypatch.setattr(forms, "sync_playwright", _ctx.nullcontext, raising=False)
 
 
@@ -726,6 +730,22 @@ def test_form_drain_stops_when_the_rolling_window_is_full(monkeypatch, drain_env
     assert drain_env["removed"] == []
 
 
+def test_unconfirmed_form_uses_last_slot_without_marking_applied(monkeypatch, drain_env):
+    _stub_playwright(monkeypatch)
+    _stub_browser(monkeypatch, autofill_result=True)
+    monkeypatch.setattr(forms, "HH_APPLY_ROLLING_CAP", 1)
+    monkeypatch.setattr(forms.store, "forms", lambda: {
+        "111": {"url": "https://hh.ru/vacancy/111"},
+        "222": {"url": "https://hh.ru/vacancy/222"},
+    })
+    tried = []
+    monkeypatch.setattr(forms, "try_autofill", lambda page, cand, mode:
+                        tried.append(cand.id) or ApplyOutcome.UNCONFIRMED)
+    assert forms.run() == {"forms": 2, "submitted": 0}
+    assert tried == ["111"]
+    assert drain_env["journal"] == []
+
+
 def test_form_drain_stops_at_the_rolling_cap_mid_queue(monkeypatch, drain_env):
     """44 отклика в окне при потолке 45 -> проходит ровно один, второй submit не жмётся."""
     _stub_playwright(monkeypatch)
@@ -810,14 +830,14 @@ def _autofill_env(monkeypatch, fill_ok):
 def test_unfilled_field_blocks_submit(monkeypatch):
     page = _RecPage()
     _autofill_env(monkeypatch, fill_ok=False)
-    assert forms.try_autofill(page, SimpleNamespace(id="1", name="X")) is False
+    assert forms.try_autofill(page, SimpleNamespace(id="1", name="X")) is ApplyOutcome.FORM
     assert page.clicks == []                      # submit НЕ нажат
 
 
 def test_filled_field_allows_submit(monkeypatch):
     page = _RecPage()
     _autofill_env(monkeypatch, fill_ok=True)
-    assert forms.try_autofill(page, SimpleNamespace(id="1", name="X")) is True
+    assert forms.try_autofill(page, SimpleNamespace(id="1", name="X")) is ApplyOutcome.APPLIED
     assert page.clicks == [RESPONSE_SUBMIT]
 
 

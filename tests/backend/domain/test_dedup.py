@@ -68,6 +68,17 @@ def test_copy_from_lower_priority_portal_is_dropped():
     assert dropped == {"talanto": 1}
 
 
+def test_secondary_publication_belongs_to_first_primary_only():
+    recs = [rec(source="talanto", vid="t"), rec(source="hh", vid="h1"),
+            rec(source="hh", vid="h2"), rec(source="hirify", vid="r")]
+    links = []
+    kept, dropped = dedup_cross_source(
+        recs, PRIORITY, on_copy=lambda main, copy: links.append((main.vacancy.id, copy.vacancy.id)))
+    assert [r.vacancy.id for r in kept] == ["h1", "h2"]
+    assert dropped == {"talanto": 1, "hirify": 1}
+    assert links == [("h1", "t"), ("h1", "r")]
+
+
 def test_winner_is_by_priority_not_by_input_order():
     """hh идёт первым в SOURCES, потому что с него работает автоотклик."""
     recs = [rec(source="talanto", vid="2"), rec(source="hh", vid="1")]

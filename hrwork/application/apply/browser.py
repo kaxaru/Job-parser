@@ -39,6 +39,34 @@ HH_PASSWORD = os.getenv("HH_PASSWORD", "").strip()
 # по телефону деградирует в ручной (--login с окном).
 HR_LOGIN_PHONE = os.getenv("HR_LOGIN_PHONE", "").strip()
 
+# ── Именованные интервалы (R2-P2.6) ──────────────────────────────────────────────────────
+# Значения — рабочие, снятые с живых прогонов и инцидентов (19.07, 02.08, 28.07). Не менять
+# «на глаз»: у каждого своё назначение, а не общий таймаут «на всё».
+NAV_ROOT_TIMEOUT_MS       = 20_000   # корень HH после goto; на нём прогон висел 50 минут
+NAV_SETTLE_MS             = 800      # пауза после подтверждённого перехода
+DDG_RETRY_PAUSE_MS        = 6_000    # DDoS-Guard-челлендж: дать дожевать JS
+NAV_RETRY_PAUSE_MS        = 2_000    # обычная повторная попытка навигации
+LOGIN_HEADER_TIMEOUT_MS   = 10_000   # шапка главной: по ней определяется вход
+LOGIN_SETTLE_MS           = 1_500    # SPA/навигация после проверки входа
+UI_VISIBLE_TIMEOUT_MS     = 6_000    # клик/заполнение видимого элемента
+PHONE_SCREEN_PAUSE_MS     = 2_000    # между экранами входа по телефону
+PHONE_SUBMIT_PAUSE_MS     = 2_500    # после «Войти» на первом экране
+PHONE_FILL_PAUSE_MS       = 500      # маска номера: дать принять значение
+PHONE_TYPING_DELAY_MS     = 80       # посимвольный ввод номера в маску
+SMS_REQUEST_PAUSE_MS      = 3_000    # после «Дальше», до чтения SMS
+OTP_INPUT_PAUSE_MS        = 1_000    # после ввода кода, до подтверждения
+OTP_POLL_MS               = 2_000    # опрос исчезновения формы кода
+OTP_CONFIRM_STEPS         = 20       # ~40 с ожидания подтверждения кода
+AUTOLOGIN_STEP_PAUSE_MS   = 1_200    # шаг многошаговой формы входа
+MANUAL_LOGIN_POLL_MS      = 2_000    # ручной вход в окне --login
+MANUAL_LOGIN_STEPS        = 150      # 150 × 2 с = 5 минут, как обещает подсказка
+MANUAL_LOGIN_TIMEOUT_S    = MANUAL_LOGIN_STEPS * MANUAL_LOGIN_POLL_MS // 1_000
+RESUME_RENDER_TIMEOUT_MS  = 8_000    # отрисовка списка резюме
+RESUME_RENDER_RETRY_MS    = 2_000    # повторное ожидание отрисовки резюме
+BUMP_CLICK_SETTLE_MS      = 1_500    # после клика «Поднять в поиске»
+TEXT_READ_TIMEOUT_MS      = 2_000    # чтение текста кнопки/подсказки
+
+
 # data-qa элементов многошаговой формы /account/login (стабильны между деплоями,
 # в отличие от хэшированных magritte-классов). Флоу:
 #   submit-button (тип APPLICANT по умолчанию) -> credential-type-EMAIL (radio)
@@ -128,7 +156,14 @@ def _same_document(current: str, requested: str) -> bool:
         h = (u.hostname or "").lower()
         return h[4:] if h.startswith("www.") else h
 
-    return host(cur) == host(req) and cur.path.rstrip("/") == req.path.rstrip("/")
+    def same_host(a: str, b: str) -> bool:
+        # HH штатно уводит hh.ru на региональный поддомен (samara.hh.ru и т.п.).
+        # Это тот же документ HH; чужой хост с похожим суффиксом не принимаем.
+        def hh_domain(h: str) -> bool:
+            return h == "hh.ru" or h.endswith(".hh.ru")
+        return a == b or (hh_domain(a) and hh_domain(b))
+
+    return same_host(host(cur), host(req)) and cur.path.rstrip("/") == req.path.rstrip("/")
 
 
 def _goto(page: Any, url: str, tries: int = 3) -> bool:
@@ -138,15 +173,27 @@ def _goto(page: Any, url: str, tries: int = 3) -> bool:
     `page.goto` (timeout, оборванная сеть, упавший контекст) в DOM остаётся ПРЕДЫДУЩАЯ страница
     HH, её `#HH-React-Root` проходил прежнюю проверку, и вызывающий читал старую вакансию под
     новым id — ложное ALREADY или клик не по той карточке. Поэтому успех = корень HH И текущий
-    URL соответствует запрошенному (хост+путь, `_same_document`)."""
+    URL соответствует запрошенному (хост+путь, `_same_document`).
+
+    Редирект на капчу — НЕ ошибка перехода и НЕ повод повторять: каждый следующий заход под
+    капчей подтверждает HH бот-флаг (инцидент 28.07). Возвращаем False сразу, без ретраев;
+    вызывающий отличает капчу через `is_captcha(page)` после False."""
     for attempt in range(tries):
         with contextlib.suppress(Exception):
             page.goto(url, wait_until="domcontentloaded")
         with contextlib.suppress(Exception):
-            page.wait_for_selector(_HH_ROOT, timeout=20_000)
+            page.wait_for_selector(_HH_ROOT, timeout=NAV_ROOT_TIMEOUT_MS)
             if _same_document(str(page.url), url):
-                page.wait_for_timeout(800)
+                page.wait_for_timeout(NAV_SETTLE_MS)
+                if is_captcha(page):
+                    log.error("HH увёл на /account/captcha вместо {} — навигацию не повторяю, "
+                              "прогон должен остановиться", url)
+                    return False
                 return True
+        if is_captcha(page):
+            log.error("HH увёл на /account/captcha вместо {} — навигацию не повторяю, "
+                      "прогон должен остановиться", url)
+            return False
         # челлендж не уступил — дать ему дожевать JS и повторить. Чтение title/body
         # обёрнуто: во время навигации DDoS-Guard контекст рушится («Execution context
         # was destroyed») и голый page.title() уронил бы весь прогон.
@@ -159,7 +206,7 @@ def _goto(page: Any, url: str, tries: int = 3) -> bool:
         if is_ddg:
             log.info("DDoS-Guard: жду прохождения челленджа (попытка {}/{})…", attempt + 1, tries)
         with contextlib.suppress(Exception):
-            page.wait_for_timeout(6_000 if is_ddg else 2_000)
+            page.wait_for_timeout(DDG_RETRY_PAUSE_MS if is_ddg else NAV_RETRY_PAUSE_MS)
     return False
 
 
@@ -189,8 +236,8 @@ def _session_state(page: Any) -> LoginState:
     if not _goto(page, HOME_URL):               # лёгкая страница + переждать DDoS-Guard
         return LoginState.UNKNOWN
     with contextlib.suppress(Exception):        # дождаться отрисовки шапки (SPA)
-        page.wait_for_selector('[data-qa^="mainmenu"]', timeout=10_000)
-    page.wait_for_timeout(1_500)                # дать осесть возможной навигации
+        page.wait_for_selector('[data-qa^="mainmenu"]', timeout=LOGIN_HEADER_TIMEOUT_MS)
+    page.wait_for_timeout(LOGIN_SETTLE_MS)      # дать осесть возможной навигации
     with contextlib.suppress(Exception):
         if "/account/login" in page.url or "/account/signup" in page.url:
             return LoginState.ANONYMOUS
@@ -198,7 +245,7 @@ def _session_state(page: Any) -> LoginState:
     try:
         ok = page.locator(_ANON_MARKERS).count() == 0
     except Exception:                           # навигация в момент count -> перепроверим
-        page.wait_for_timeout(1_500)
+        page.wait_for_timeout(LOGIN_SETTLE_MS)
         try:
             ok = page.locator(_ANON_MARKERS).count() == 0
         except Exception:
@@ -221,8 +268,8 @@ def _shown(page: Any, selector: str) -> bool:
 def _try_click(page: Any, selector: str, *, force: bool = False) -> bool:
     with contextlib.suppress(Exception):
         loc = page.locator(selector).first
-        loc.wait_for(state="visible", timeout=6_000)
-        loc.check(force=True) if force else loc.click(timeout=6_000)
+        loc.wait_for(state="visible", timeout=UI_VISIBLE_TIMEOUT_MS)
+        loc.check(force=True) if force else loc.click(timeout=UI_VISIBLE_TIMEOUT_MS)
         return True
     return False
 
@@ -230,8 +277,8 @@ def _try_click(page: Any, selector: str, *, force: bool = False) -> bool:
 def _try_fill(page: Any, selector: str, value: str) -> bool:
     with contextlib.suppress(Exception):
         loc = page.locator(selector).first
-        loc.wait_for(state="visible", timeout=6_000)
-        loc.fill(value, timeout=6_000)
+        loc.wait_for(state="visible", timeout=UI_VISIBLE_TIMEOUT_MS)
+        loc.fill(value, timeout=UI_VISIBLE_TIMEOUT_MS)
         return True
     return False
 
@@ -283,13 +330,13 @@ def _phone_login(page: Any) -> bool:
         return False
     if not _goto(page, LOGIN_URL):
         log.warning("DDoS-Guard не пройден на странице логина — headed/повтори")
-    page.wait_for_timeout(2_000)
+    page.wait_for_timeout(PHONE_SCREEN_PAUSE_MS)
     if is_captcha(page):
         log.warning("HH показал капчу на входе — доведи вручную (--login)")
         return False
     log.debug("phone-login[{}]: экран «Войти», номер …{}", ACCOUNT.code, phone[-4:])
     _try_click(page, _SUBMIT)                     # экран 1 -> «Войти»
-    page.wait_for_timeout(2_500)
+    page.wait_for_timeout(PHONE_SUBMIT_PAUSE_MS)
     if is_captcha(page):
         log.warning("HH показал капчу после «Войти» — доведи вручную (--login)")
         return False
@@ -298,16 +345,16 @@ def _phone_login(page: Any) -> bool:
     if not _try_fill(page, _PHONE_INPUT, phone):
         log.warning("Аккаунт {}: поле номера не найдено — вёрстка формы изменилась", ACCOUNT.code)
         return False
-    page.wait_for_timeout(500)
+    page.wait_for_timeout(PHONE_FILL_PAUSE_MS)
     with contextlib.suppress(Exception):          # маска телефона могла не принять .fill
         loc = page.locator(_PHONE_INPUT).first
         if re.sub(r"\D", "", loc.input_value() or "")[-10:] != phone:
             loc.click()
             loc.press("Control+A")
             loc.press("Delete")
-            loc.type(phone, delay=80)
+            loc.type(phone, delay=PHONE_TYPING_DELAY_MS)
     _try_click(page, _SUBMIT)                      # «Дальше» -> запрос SMS
-    page.wait_for_timeout(3_000)
+    page.wait_for_timeout(SMS_REQUEST_PAUSE_MS)
     if is_captcha(page):
         log.warning("HH показал капчу после запроса кода — доведи вручную (--login)")
         return False
@@ -321,10 +368,10 @@ def _phone_login(page: Any) -> bool:
     if not _fill_otp(page, code):
         log.warning("Аккаунт {}: поле кода не найдено — вёрстка формы изменилась", ACCOUNT.code)
         return False
-    page.wait_for_timeout(1_000)
+    page.wait_for_timeout(OTP_INPUT_PAUSE_MS)
     _try_click(page, _SUBMIT)                      # подтвердить код (если кнопка есть)
-    for _ in range(20):                            # ждём исчезновения формы (до ~40с)
-        page.wait_for_timeout(2_000)
+    for _ in range(OTP_CONFIRM_STEPS):             # ждём исчезновения формы
+        page.wait_for_timeout(OTP_POLL_MS)
         if is_captcha(page):
             log.warning("HH показал капчу на подтверждении — доведи вручную (--login)")
             return False
@@ -362,7 +409,7 @@ def _auto_login(page: Any) -> bool:
 
     filled_email = filled_pw = False
     for step in range(14):                     # ограничитель: форма ≤6 шагов + запас на DDG
-        page.wait_for_timeout(1_200)           # дать SPA/челленджу дорисоваться
+        page.wait_for_timeout(AUTOLOGIN_STEP_PAUSE_MS)   # дать SPA/челленджу дорисоваться
         if not _on_login_form(page):
             return True                        # форма исчезла -> вошли
 
@@ -447,16 +494,17 @@ def login() -> None:
                             "После капчи, если надо, нажми «Войти». НЕ закрывай окно.")
             else:
                 log.info("Доверши вход в окне (код из письма/DDoS-Guard). НЕ закрывай окно.")
-            log.info("Жду до 5 минут и закрою окно сам после проверки…")
+            log.info("Жду до {} минут и закрою окно сам после проверки…",
+                     MANUAL_LOGIN_TIMEOUT_S // 60)
             # пока форма не исчезнет: как только капча пройдена и мы на экране ПАРОЛЯ —
             # дожимаем «Войти». submit жмём ТОЛЬКО при видимом поле пароля, чтобы
             # случайно не уйти в отправку кода на почту.
-            for _ in range(150):               # 150 × 2c = 5 мин
+            for _ in range(MANUAL_LOGIN_STEPS):
                 if not _on_login_form(page):
                     break
                 if not _captcha_shown(page) and _shown(page, _PW_INPUT):
                     _try_click(page, _SUBMIT)
-                page.wait_for_timeout(2_000)
+                page.wait_for_timeout(MANUAL_LOGIN_POLL_MS)
             if _session_state(page) is LoginState.LOGGED_IN:
                 if account_session.verify_session():
                     log.success("Вход сохранён: {} — теперь run() идёт headless по крону", PROFILE_DIR)
@@ -488,10 +536,10 @@ def bump_resumes(page: Any) -> int:
         with contextlib.suppress(Exception):
             page.wait_for_selector(
                 '[data-qa^="resume-card"], button[data-qa~="resume-update-button"]',
-                timeout=8_000)
+                timeout=RESUME_RENDER_TIMEOUT_MS)
             rendered = True
             break
-        page.wait_for_timeout(2_000)
+        page.wait_for_timeout(RESUME_RENDER_RETRY_MS)
     if not rendered:
         log.warning("Страница резюме не отрисовалась (DDoS-Guard/headless?) — "
                     "поднятие пропущено, повтори или запусти с --headed")
@@ -504,12 +552,12 @@ def bump_resumes(page: Any) -> int:
             b = btns.nth(i)
             txt = ""
             with contextlib.suppress(Exception):
-                txt = b.inner_text(timeout=2_000).lower()
+                txt = b.inner_text(timeout=TEXT_READ_TIMEOUT_MS).lower()
             if "в поиске" not in txt:            # платную «Поднять автоматически» пропускаем
                 continue
             if b.is_enabled():
                 b.click()
-                page.wait_for_timeout(1_500)
+                page.wait_for_timeout(BUMP_CLICK_SETTLE_MS)
                 n += 1
         except Exception as e:
             log.debug("Поднятие #{}: {}", i, e)
@@ -519,7 +567,7 @@ def bump_resumes(page: Any) -> int:
         with contextlib.suppress(Exception):
             loc = page.get_by_text(re.compile("Поднять вручную можно")).first
             if loc.count():
-                when = " — " + loc.inner_text(timeout=2_000).replace("\n", " ").strip()
+                when = " — " + loc.inner_text(timeout=TEXT_READ_TIMEOUT_MS).replace("\n", " ").strip()
         log.info("Поднято резюме: 0 (кулдаун HH 4ч, кнопка скрыта{})", when)
     else:
         log.success("Поднято резюме: {} (лимит HH — раз в 4 часа)", n)

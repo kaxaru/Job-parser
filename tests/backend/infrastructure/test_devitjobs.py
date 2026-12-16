@@ -1,4 +1,4 @@
-"""Адаптер devitjobs.uk — британская IT-доска, вся выдача одним запросом.
+"""Адаптер devitjobs.com — британская IT-доска, вся выдача одним запросом.
 
 Здесь проверяются маппинг внешней схемы в домен (ACL) и ретраи транспорта — сеть подменена,
 живых запросов нет.
@@ -58,7 +58,15 @@ def test_devitjobs_maps_card_to_domain():
     assert v.employer == "Emponics"
     assert v.city == "Almondsbury"
     assert v.source == "devitjobs"
-    assert r.url == "https://devitjobs.uk/jobs/Emponics-AI-Deployment-Engineer"
+    assert r.url == "https://devitjobs.com/jobs/Emponics-AI-Deployment-Engineer"
+
+
+def test_devitjobs_endpoint_is_on_the_live_dot_com_host():
+    """P1.10, 16.12.2026: devitjobs.uk отдаёт HTML «Sign Up» (редирект на
+    app.jobcopilot.com), и адаптер видел «битый JSON» — четыре прогона подряд с нулём.
+    Живой API переехал на devitjobs.com; адрес возврата к .uk снова обнулит источник."""
+    assert devitjobs.DEVITJOBS_URL == "https://devitjobs.com/api/jobsLight"
+    assert devitjobs.SITE == "https://devitjobs.com"
 
 
 def test_devitjobs_annual_pounds_become_monthly():

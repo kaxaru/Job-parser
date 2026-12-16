@@ -29,6 +29,7 @@ import pytest
 
 import hh
 from hrwork.application import collect as collect_mod
+from hrwork.application import vacancy_history
 from hrwork.domain.models import Vacancy
 from hrwork.domain.schedule import Schedule
 from hrwork.infrastructure import storage
@@ -263,6 +264,9 @@ def _setup(tmp_path, monkeypatch, *, sources: list[str],
     # гейта идут оттуда, оркестратор meta не трогает. Отчёт прогона — у своего владельца.
     monkeypatch.setattr(files, "META_FILE", meta_path)
     monkeypatch.setattr(run_status, "COLLECT_RUN_FILE", run_path)
+    # История изменений вакансий — тоже в tmp_path: сбор в тесте не имеет права писать
+    # в живой data/vacancy_history.json.
+    monkeypatch.setattr(vacancy_history, "HISTORY_FILE", tmp_path / "vacancy_history.json")
     # Патчи — в оркестраторе: `hh.collect` — тонкая обёртка над ним. Репозиторий подменяется
     # на ФАБРИКЕ (единственная точка создания), а не на конкретном классе: тест проверяет
     # именно то, что потребители ходят через неё.
@@ -640,20 +644,22 @@ def test_enrich_keeps_pre_dedup_base(tmp_path, monkeypatch):
     # Дозагрузка карточек тоже зовёт repo.save, а save_meta переписывает meta целиком.
     # Без переноса ключа enrich стирал бы базу гейта, и следующий сбор молча съезжал
     # на мягкий post-dedup фолбэк.
+    # enrich работает только по записям hh (P1.4), но save_meta всё равно переписывает
+    # meta целиком — поэтому в кеше есть и hh-запись, на которой прогон доходит до save.
     repo, meta_path, _run_path = _setup(
         tmp_path, monkeypatch,
         sources=["talanto"],
-        cache=_batch("talanto", 800),
+        cache=_batch("talanto", 800) + _batch("hh", 1),
         today={},
-        meta={"count": 800, META_KEY: {"talanto": 1000}})
+        meta={"count": 801, META_KEY: {"talanto": 1000}})
     monkeypatch.setattr(hh, "HHHtmlClient", _StubEnrichClient)
 
     asyncio.run(hh.enrich(only_empty=False))
 
     after = _meta(meta_path)
     assert after[META_KEY] == {"talanto": 1000}
-    assert after["count"] == 800
-    assert len(repo.saved) == 800
+    assert after["count"] == 801
+    assert len(repo.saved) == 801
 
 
 # ─── База гейта как функция: _prior_by_source ─────────────────────────────────
@@ -667,6 +673,9 @@ def test_prior_base_falls_back_to_meta_when_report_has_no_base(tmp_path, monkeyp
     atomic_write_json(run_path, {"status": "failed", "saved": False, "sources": {}})
     monkeypatch.setattr(files, "META_FILE", meta_path)
     monkeypatch.setattr(run_status, "COLLECT_RUN_FILE", run_path)
+    # История изменений вакансий — тоже в tmp_path: сбор в тесте не имеет права писать
+    # в живой data/vacancy_history.json.
+    monkeypatch.setattr(vacancy_history, "HISTORY_FILE", tmp_path / "vacancy_history.json")
 
     assert dict(collect_mod._prior_by_source([])) == {"talanto": 1000}
 
@@ -680,6 +689,9 @@ def test_prior_base_falls_back_to_cache_records_when_meta_has_no_base(tmp_path, 
     atomic_write_json(run_path, {})
     monkeypatch.setattr(files, "META_FILE", meta_path)
     monkeypatch.setattr(run_status, "COLLECT_RUN_FILE", run_path)
+    # История изменений вакансий — тоже в tmp_path: сбор в тесте не имеет права писать
+    # в живой data/vacancy_history.json.
+    monkeypatch.setattr(vacancy_history, "HISTORY_FILE", tmp_path / "vacancy_history.json")
 
     assert dict(collect_mod._prior_by_source(_batch("hh", 3))) == {"hh": 3}
 

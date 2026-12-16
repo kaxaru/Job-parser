@@ -248,8 +248,8 @@ def test_known_post_paths_dispatch_to_their_handlers(path, attr, marker):
 
 # ───────────── гарды источника: CSRF и DNS-rebinding (аудит 08.08.2026) ─────────────
 # POST здесь ДЕЙСТВУЕТ: /api/apply шлёт необратимый отклик работодателю, /api/marks
-# перезаписывает журнал отметок целиком. До фикса источник запроса не проверялся, и любая
-# открытая вкладка могла отправить и то, и другое simple-запросом без preflight.
+# меняет журнал отметок. До фикса источник запроса не проверялся, и любая открытая вкладка
+# могла отправить и то, и другое simple-запросом без preflight.
 
 
 def _post(path=server._API_APPLY, headers=None):
@@ -417,36 +417,87 @@ def test_search_page_keeps_the_source_options_marker():
 
 # ─────────────────────────── лимит тела POST ───────────────────────────
 
-@pytest.mark.parametrize("attr", ["_marks_post", "_apply_post"])
-def test_oversized_post_body_rejected_with_413(attr):
-    # Тело больше _MAX_BODY отбивается 413 ДО чтения rfile — оба POST-хендлера охраняют потолок.
-    h = _bare_handler(command="POST",
-                      headers={"Content-Length": str(server._MAX_BODY + 1)})
-    r = getattr(h, attr)()
-    assert r.status == 413
+@pytest.mark.parametrize("path", ["/api/marks", "/api/apply", "/api/review", "/api/kanban"])
+@pytest.mark.parametrize(("length", "expected"), [
+    (str(server._MAX_BODY + 1), 413),
+    ("not-a-number", 400),
+    ("-1", 400),
+])
+def test_invalid_content_length_is_rejected_before_reading_body(path, length, expected):
+    h = _bare_handler(path=path, command="POST", headers={"Content-Length": length})
+    captured = []
+    h._write = captured.append
+    h.do_POST()
+    assert captured[0].status == expected
 
 
-def test_at_limit_marks_body_is_accepted(monkeypatch):
+def test_at_limit_marks_body_is_accepted():
     # Граница off-by-one: гейт это `>`, а не `>=` -> ровно _MAX_BODY должен проходить (204).
     # rfile отдаёт короткое тело b"{}" вместо целого мегабайта: проверяем, что гейт ПУСКАЕТ
     # запрос ровно на лимите, а не сам разбор — b"{}" стоит за любое валидное тело <= 1 МБ.
-    monkeypatch.setattr(server.store, "set_marks", lambda full: None)
     h = _bare_handler(command="POST",
                       headers={"Content-Length": str(server._MAX_BODY)}, body=b"{}")
     assert h._marks_post().status == 204
 
 
-@pytest.mark.parametrize("attr", ["_marks_post", "_apply_post"])
-def test_bad_content_length_rejected_with_400(attr):
-    # Нечисловой Content-Length -> 400, а не падение int() наверх.
-    h = _bare_handler(command="POST", headers={"Content-Length": "not-a-number"})
-    assert getattr(h, attr)().status == 400
+@pytest.mark.parametrize("path", ["/api/review", "/api/kanban"])
+@pytest.mark.parametrize("raw, message", [
+    (b"[]", "expected object"),
+    (b"\xff", "bad json"),
+    (b"{", "bad json"),
+])
+def test_invalid_request_cannot_change_local_state(path, raw, message):
+    h = _bare_handler(path=path, command="POST",
+                      headers={"Content-Length": str(len(raw))}, body=raw)
+    captured = []
+    h._write = captured.append
+    h.do_POST()
+    assert (captured[0].status, json.loads(captured[0].body)) == (400, {"error": message})
+
+
+@pytest.mark.parametrize("path", ["/api/review", "/api/kanban"])
+def test_another_site_cannot_change_local_state(path):
+    assert _post(path=path, headers={"Sec-Fetch-Site": "cross-site"}).status == 403
 
 
 def test_non_object_marks_body_rejected_with_400():
-    # marks — это карта {id: status}; массив/скаляр отвергается (не затираем marks.json мусором).
+    # Патч отметок — объект; массив/скаляр отвергается (не затираем marks.json мусором).
     h = _bare_handler(command="POST", headers={"Content-Length": "7"}, body=b"[1,2,3]")
     assert h._marks_post() == Resp(400, b"expected object")
+
+
+def test_empty_marks_patch_is_a_noop_without_rewriting_the_file(monkeypatch):
+    # Пустой патч — не «стереть всё» (старый контракт полной карты): marks.json не трогаем.
+    seen = []
+    monkeypatch.setattr(server.store, "apply_marks",
+                        lambda updates, removed: seen.append((updates, removed)))
+    h = _bare_handler(command="POST", headers={"Content-Length": "2"}, body=b"{}")
+    assert h._marks_post() == Resp(204)
+    assert seen == []
+
+
+def test_marks_post_passes_changes_and_explicit_removals_to_the_store(monkeypatch):
+    # R2-P1.7: тело — только изменения этой вкладки. Снятие приходит отдельным списком,
+    # а не отсутствием ключа в полной карте: иначе не отличить «снял» от «ещё не видел».
+    seen = []
+    monkeypatch.setattr(server.store, "apply_marks",
+                        lambda updates, removed: seen.append((updates, removed)))
+    body = json.dumps({"set": {"2": "rejected"}, "remove": ["1"]}).encode("utf-8")
+    h = _bare_handler(command="POST", headers={"Content-Length": str(len(body))}, body=body)
+    assert h._marks_post() == Resp(204)
+    assert seen == [({"2": "rejected"}, ["1"])]
+
+
+@pytest.mark.parametrize("body", [
+    b'{"set": []}',                 # set обязан быть объектом
+    b'{"remove": "1"}',             # remove обязан быть списком
+    b'{"remove": [1]}',             # id — строки
+    b'{"set": {"1": "applied"}, "remove": ["1"]}',   # set и remove одной метки конфликтуют
+    b'{"1": "applied"}',            # старый формат полной карты не принимаем молча
+])
+def test_malformed_marks_patch_rejected_with_400(body):
+    h = _bare_handler(command="POST", headers={"Content-Length": str(len(body))}, body=body)
+    assert h._marks_post() == Resp(400, b"bad marks patch")
 
 
 def test_non_object_apply_body_rejected_with_400():
@@ -546,9 +597,9 @@ class _WorkerSpy:
         self.calls = []
         self._status = status
 
-    def submit(self, vid, url, cover, name="", employer=""):
-        self.calls.append((vid, url, cover, name, employer))
-        return {"status": self._status, "letter": False}
+    def submit(self, vid, url, cover, name="", employer="", operation_id=""):
+        self.calls.append((vid, url, cover, name, employer, operation_id))
+        return {"status": self._status, "letter": False, "operation_id": operation_id}
 
 
 def _apply(monkeypatch, body, status="applied"):
@@ -573,7 +624,33 @@ def test_apply_sends_the_employer_to_the_apply_worker(monkeypatch):
                                              "cover": "письмо", "name": "Python Developer",
                                              "employer": "Acme"})
     assert worker.calls == [("77", "https://hh.ru/vacancy/77", "письмо",
-                             "Python Developer", "Acme")]
+                             "Python Developer", "Acme", "77")]
+
+
+def test_apply_passes_the_client_operation_id_to_the_worker(monkeypatch):
+    # P1.8: ключ операции приходит от клиента и переживает retry после таймаута.
+    resp, worker, _q = _apply(monkeypatch, {"id": "77", "url": "u", "cover": "c",
+                                            "name": "n", "operation_id": "op-42"})
+    assert worker.calls == [("77", "u", "c", "n", "", "op-42")]
+    assert json.loads(resp.body)["operation_id"] == "op-42"
+
+
+def test_apply_without_operation_id_uses_the_vacancy_id_as_a_stable_key(monkeypatch):
+    # Старая лента ключа не шлёт: id вакансии тоже запрещает второй клик после таймаута.
+    _resp, worker, _q = _apply(monkeypatch, {"id": "77", "url": "u", "cover": "c", "name": "n"})
+    assert worker.calls[0][5] == "77"
+
+
+@pytest.mark.parametrize("status", ["unknown", "pending", "running"])
+def test_incomplete_operation_status_is_not_turned_into_a_cron_queue(status, monkeypatch):
+    # Исход не получен/клик уже начат: ставить вакансию в очередь крона значило бы
+    # открыть второй путь к тому же отклику (P1.8).
+    resp, _worker, enqueued = _apply(monkeypatch, {"id": "77", "url": "u", "cover": "c",
+                                                   "name": "n", "operation_id": "op-42"},
+                                     status=status)
+    assert enqueued == []
+    assert json.loads(resp.body) == {"status": status, "operation_id": "op-42",
+                                     "letter": False}
 
 
 # RFC-004 R12: вакансию уже взял другой аккаунт — ответ `taken` до браузера и до очереди ожидания.
@@ -582,7 +659,8 @@ def test_apply_refuses_a_vacancy_taken_by_another_account(monkeypatch):
     monkeypatch.setattr(taken, "taken_by_others", lambda: {"77": "acc2"})
     resp, worker, enqueued = _apply(monkeypatch, {"id": "77", "url": "u", "cover": "c", "name": "n"},
                                     status="busy")
-    assert json.loads(resp.body) == {"status": "taken", "owner": "acc2", "letter": False}
+    assert json.loads(resp.body) == {"status": "taken", "operation_id": "77",
+                                     "owner": "acc2", "letter": False}
     assert worker.calls == []
     assert enqueued == []
 
@@ -590,7 +668,7 @@ def test_apply_refuses_a_vacancy_taken_by_another_account(monkeypatch):
 def test_apply_without_employer_sends_empty_string(monkeypatch):
     # Обратная совместимость: старая лента шлёт тело без ключа employer.
     _resp, worker, _q = _apply(monkeypatch, {"id": "77", "url": "u", "cover": "c", "name": "n"})
-    assert worker.calls == [("77", "u", "c", "n", "")]
+    assert worker.calls == [("77", "u", "c", "n", "", "77")]
 
 
 def test_busy_apply_queues_the_employer_for_the_cron(monkeypatch):
@@ -600,7 +678,8 @@ def test_busy_apply_queues_the_employer_for_the_cron(monkeypatch):
                                                    "name": "n", "employer": "Acme"},
                                      status="busy")
     assert enqueued == [("77", "u", "n", "c", "Acme")]
-    assert json.loads(resp.body) == {"status": "queued", "position": 3, "letter": False}
+    assert json.loads(resp.body) == {"status": "queued", "operation_id": "77",
+                                     "position": 3, "letter": False}
 
 
 @pytest.mark.parametrize("raw, expected", [
@@ -614,6 +693,19 @@ def test_busy_apply_queues_the_employer_for_the_cron(monkeypatch):
 def test_employer_from_request_body_is_sanitized(raw, expected, monkeypatch):
     _resp, worker, _q = _apply(monkeypatch, {"id": "77", "employer": raw})
     assert worker.calls[0][4] == expected
+
+
+def test_replies_include_earlier_hr_message_but_not_bots_empty_or_our_own(monkeypatch):
+    monkeypatch.setattr(server.crm, "chat_messages", lambda: {
+        "123": {
+            "main": {"messages": [{"text": "Наш отклик", "mine": True},
+                                  {"text": "Принято", "bot": True}]},
+            "acc2": {"messages": [{"text": "Контакт HR"}, {"text": "Спасибо", "mine": True}]},
+        },
+        "789": {"main": {"messages": [{"text": "  "}]}},
+    })
+    result = _get("/api/replies")
+    assert (result.status, json.loads(result.body)) == (200, {"123": {"acc2": True}})
 
 
 def test_chats_endpoint_keeps_contact_after_our_reply(monkeypatch):

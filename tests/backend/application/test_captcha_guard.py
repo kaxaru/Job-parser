@@ -46,3 +46,33 @@ def test_unreadable_page_is_not_captcha():
 def test_captcha_outcome_code():
     # код исхода уходит в лог и wire — фиксируем литералом
     assert ApplyOutcome.CAPTCHA.code == "captcha"
+
+
+@pytest.mark.parametrize("redirect", ["on_navigation", "after_settle"])
+def test_captcha_redirect_is_not_retried(redirect):
+    """R2-P0.4: редирект на капчу — стоп сразу, а не «ошибка перехода» с новыми заходами.
+
+    Каждый повторный заход под капчей — ещё один бот-сигнал HH (инцидент 28.07)."""
+    captcha_url = "https://hh.ru/account/captcha?backurl=/vacancy/1"
+    target = "https://hh.ru/vacancy/1"
+
+    class _Page:
+        def __init__(self):
+            self.url = target
+            self.gotos: list[str] = []
+
+        def goto(self, url, wait_until=None):
+            self.gotos.append(url)
+            if redirect == "on_navigation":
+                self.url = captcha_url
+
+        def wait_for_selector(self, *args, **kwargs):
+            return None
+
+        def wait_for_timeout(self, ms):
+            if redirect == "after_settle":
+                self.url = captcha_url
+
+    page = _Page()
+    assert browser._goto(page, target) is False
+    assert page.gotos == [target]

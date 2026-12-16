@@ -7,6 +7,7 @@ Python -> JSON -> feed-data.js. Всё in-memory: репозиторий, store,
 """
 import json
 import re
+from dataclasses import replace
 
 import pytest
 
@@ -26,7 +27,7 @@ _FX = {"USD": 1.0, "RUB": 100.0, "EUR": 0.9}
 # 2026-02-12 06:40 UTC — произвольный момент, важна только его неизменность.
 _COLLECTED_AT = 1_770_878_400.0
 _MARKS = {"v1": "applied"}
-_STATUSES = {"v1": "INVITATION"}     # у v1 есть статус работодателя из чата
+_STATUSES = {"v1": {"main": "INVITATION"}}     # у v1 есть статус работодателя из чата
 _FORMS = {"v2": {"name": "Аналитик данных"}}   # v2 — вакансия-опросник (нужна форма)
 # v1 — форма протухла при свипе (status=empty) -> карточка гасится как «не актуальна»
 _FORM_CACHE = {"v1": {"status": "empty"}, "v2": {"status": "ok"}}
@@ -104,27 +105,30 @@ def _const(js_text: str, name: str):
     raise KeyError(name)
 
 
-def _build_feed_files(out_dir, records=None, chats=None, **config_overrides):
+def _build_feed_files(out_dir, records=None, chats=None, statuses=None, **config_overrides):
     """Собрать ленту в `out_dir` с подменёнными зависимостями -> (feed-data.js, feed.html).
 
     Свой MonkeyPatch-контекст: фикстура `monkeypatch` функциональная и в модульную не годится.
     `config_overrides` — атрибуты модуля `feed` (константы конфига), чтобы проверять инжекцию
     настроек профиля, не трогая файл на диске.
 
-    Подменяются ВСЕ пять держателей CRM-состояния (`store.statuses/forms/form_cache/marks/
-    chat_messages`) плюс растяжка на настоящий загрузчик переписки: `store.chat_messages` —
-    статический делегат в `followup.load_chat_messages`, и патч надо ставить у ТОГО
-    держателя, через которого идёт вызов (`feed.store`), а растяжка ловит промах."""
+    Подменяются держатели CRM-состояния (`crm.statuses/chat_messages`, `store.forms/
+    form_cache/marks`) плюс растяжки на настоящие загрузчики: `feed.py::build_feed`
+    читает статусы и переписку через `crm`, а старый вызов `store.chat_messages` обязан
+    остаться недоступным."""
     data = out_dir / "data"
     records = _records() if records is None else records
     chats = {} if chats is None else chats
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(feed, "vacancy_repository", lambda: _Repo(records))
-        mp.setattr(feed.store, "statuses", lambda: dict(_STATUSES))
+        mp.setattr(feed.crm, "statuses",
+                   lambda: dict(_STATUSES if statuses is None else statuses))
+        mp.setattr(feed.crm, "chat_messages", lambda: dict(chats))
         mp.setattr(feed.store, "forms", lambda: dict(_FORMS))
         mp.setattr(feed.store, "form_cache", lambda: dict(_FORM_CACHE))
         mp.setattr(feed.store, "marks", lambda: dict(_MARKS))
-        mp.setattr(feed.store, "chat_messages", lambda: dict(chats))
+        mp.setattr(feed.store, "chat_messages", _live_crm_tripwire)
+        mp.setattr(followup, "load_statuses", _live_crm_tripwire)
         mp.setattr(followup, "load_chat_messages", _live_crm_tripwire)
         mp.setattr(feed.rates, "get_rates", lambda: dict(_FX))
         # Живая data/cache_meta.json в тестах не читается — та же причина, что у CRM-стейта
@@ -140,9 +144,9 @@ def _build_feed_files(out_dir, records=None, chats=None, **config_overrides):
                 (data / "feed.html").read_text(encoding="utf-8"))
 
 
-def _build_feed_data(out_dir, records=None, chats=None, **config_overrides):
+def _build_feed_data(out_dir, records=None, chats=None, statuses=None, **config_overrides):
     """Только текст feed-data.js (большинству тестов HTML не нужен)."""
-    return _build_feed_files(out_dir, records, chats, **config_overrides)[0]
+    return _build_feed_files(out_dir, records, chats, statuses, **config_overrides)[0]
 
 
 @pytest.fixture(scope="module")
@@ -182,7 +186,7 @@ def test_feed_globals_are_rebuilt_for_every_test(case, feed_globals):
 
 
 @pytest.mark.parametrize("name", [
-    "VACANCIES", "SAL_MAX", "SAVED_MARKS", "FX_RATES", "FX_ALIAS",
+    "VACANCIES", "DUPLICATE_GROUPS_PY", "SAL_MAX", "SAVED_MARKS", "FX_RATES", "FX_ALIAS",
     "STATE_LABELS_PY", "RESUME_CORE_PY", "MARK_VALUES_PY",
     "CHAT_FROZEN_PY",
     # Код «бот-интервью» (единственный ЖЁЛТЫЙ фриз) — отдельный мост, а не вывод из набора:
@@ -238,6 +242,34 @@ def test_feed_data_defines_expected_global(name, feed_globals):
     проверял бы чужое резюме, а не договор проекта (та же причина, по которой его нет
     в `test_feed_bridge.py`)."""
     assert f"const {name} = " in feed_globals["text"]
+
+
+def test_exact_duplicates_retain_independent_links_fields_and_descriptions(tmp_path):
+    primary = _records()[0]
+    copy = replace(primary, vacancy=replace(primary.vacancy, id="habr_9", source="habr", city="Тула"),
+                   url="https://career.habr.com/vacancies/9", description_html="<p>Второй оригинал</p>")
+    payload = _build_feed_data(tmp_path, records=[replace(primary, copies=(copy,))])
+    assert [(v["id"], v["url"], v["city"]) for v in _const(payload, "VACANCIES")] == [
+        ("v1", "https://hh.ru/vacancy/v1", "Москва"),
+        ("habr_9", "https://career.habr.com/vacancies/9", "Тула"),
+    ]
+    assert [g["ids"] for g in _const(payload, "DUPLICATE_GROUPS_PY")] == [["v1", "habr_9"]]
+    descriptions = (tmp_path / "data" / "feed-desc.js").read_text(encoding="utf-8")
+    assert '"habr_9": "<p>Второй оригинал</p>"' in descriptions
+
+
+@pytest.mark.parametrize("other_portal,expected", [
+    ("talanto", [["v1", "talanto_2", "hirify_1"]]),
+    ("hirify", [["v1", "hirify_1"]]),
+])
+def test_combining_exact_and_similar_preserves_same_portal_posts(tmp_path, other_portal, expected):
+    base = _records()[0]
+    primary = replace(base, vacancy=replace(base.vacancy, name="Python-разработчик"))
+    copy = replace(primary, vacancy=replace(primary.vacancy, id="hirify_1", source="hirify"))
+    other = replace(base, vacancy=replace(base.vacancy, name="Python Developer",
+                                         source=other_portal, id=other_portal + "_2"))
+    text = _build_feed_data(tmp_path, records=[replace(primary, copies=(copy,)), other])
+    assert [g["ids"] for g in _const(text, "DUPLICATE_GROUPS_PY")] == expected
 
 
 def test_globals_guard_covers_every_injected_const(feed_globals):
@@ -303,7 +335,8 @@ def test_bot_interview_code_injected_from_python(feed_globals):
     ("v1", "remote_any", True),         # schedule=remote
     ("v1", "role", "Backend"),
     ("v1", "resp", 7),
-    ("v1", "status", "INVITATION"),     # из store.statuses
+    ("v1", "status", "INVITATION"),     # основной профиль; полная карта — statusByAcct
+    ("v1", "statusByAcct", {"main": "INVITATION"}),
     ("v1", "needs_form", False),
     ("v1", "form_dead", True),          # свип: status=empty -> не актуальна
     ("v1", "source", "hh"),
@@ -321,10 +354,31 @@ def test_bot_interview_code_injected_from_python(feed_globals):
     ("v2", "source", "hirify"),
     # ts последнего ЖИВОГО ответа HR: ботовый (10.07) и наш (03.07) не считаются
     ("v1", "hr_ts", "2026-07-04T11:00:00+03:00"),
+    ("v1", "hrByAcct", {"main": "2026-07-04T11:00:00+03:00"}),
     ("v2", "hr_ts", ""),                # переписки нет
+    ("v2", "hrByAcct", None),
 ])
 def test_vacancy_card_field_survives_roundtrip(vid, field, expected, feed_globals):
     assert feed_globals["vacancies_by_id"][vid][field] == expected
+
+
+def test_two_profiles_keep_their_own_status_and_hr_reply(tmp_path):
+    """R2-P2.3: у одной вакансии два профиля — РАЗНЫЕ статус и время ответа.
+
+    Плоский `status`/`hr_ts` основного нельзя показывать второму: фронт выбирает по
+    `statusByAcct`/`hrByAcct`, а `model.js::effectiveStatus/effectiveHr` сужает фильтром
+    профиля. Литералы — ожидаемый результат из спецификации, не вычисление из карточки."""
+    statuses = {"v1": {"main": "DISCARD", "acc2": "INVITATION"}}
+    chats = {"v1": {
+        "main": {"messages": [{"text": "Отказ", "ts": "2026-07-01T10:00:00+03:00"}]},
+        "acc2": {"messages": [{"text": "Приглашаем", "ts": "2026-07-05T12:00:00+03:00"}]},
+    }}
+    card = _const(_build_feed_data(tmp_path, statuses=statuses, chats=chats), "VACANCIES")[0]
+    assert card["status"] == "DISCARD"
+    assert card["statusByAcct"] == {"main": "DISCARD", "acc2": "INVITATION"}
+    assert card["hr_ts"] == "2026-07-01T10:00:00+03:00"
+    assert card["hrByAcct"] == {"main": "2026-07-01T10:00:00+03:00",
+                               "acc2": "2026-07-05T12:00:00+03:00"}
 
 
 @pytest.mark.parametrize("vid", ["v1", "v2"])
@@ -332,7 +386,7 @@ def test_hr_reply_ts_is_empty_without_chats(vid, tmp_path):
     """Без переписки поле пустое у ВСЕХ карточек.
 
     РЕГРЕССИЯ 08.08.2026 (находка 59, тот же класс, что funnel-инцидент того же дня):
-    `feed.py::_last_hr_replies` зовёт `store.chat_messages()`, а фикстура сборки его не
+    `feed.py::_last_hr_replies` читает переписку аккаунтов, а старая фикстура её не
     подменяла — `hr_ts` считался из CRM-состояния запускающего, и результат теста зависел
     от того, кто ответил разработчику в чатах HH. Растяжка `_live_crm_tripwire` держит
     подмену на месте, этот тест — что подменённое пусто именно пусто."""
@@ -461,7 +515,8 @@ def test_apply_labels_bridge_carries_the_feed_button_labels(feed_globals):
     """Подписи кнопки «Откликнуться в фоне» едут ЦЕЛИКОМ и дословно (`apply/outcome.py::APPLY_LABELS`).
 
     Ключи — коды `ApplyOutcome` (applied|already|form|skip|unconfirmed|captcha) И
-    `TransportStatus` (queued|busy|no-session|taken|error): и то, что отдаёт воркер, и то,
+    `TransportStatus` (queued|busy|no-session|taken|error|pending|running|unknown):
+    и то, что отдаёт воркер, и то,
     что сервер пишет сам.
     До 23.09.2026 этот словарь был единственным в ленте БЕЗ моста, и дрейф уже случился —
     `taken` в нём отсутствовал, и `main.js` показывал сырое `taken` вместо подписи
@@ -479,6 +534,9 @@ def test_apply_labels_bridge_carries_the_feed_button_labels(feed_globals):
         "no-session": "⚠ нет сессии — hh.py autoclick --login",
         "taken":      "🚫 вакансию уже взял другой аккаунт",
         "error":      "⚠ ошибка",
+        "pending":    "⏳ в очереди воркера — отклик ещё не отправлен",
+        "running":    "⏳ отклик выполняется — результат ещё неизвестен",
+        "unknown":    "⚠ исход неизвестен — повтор не отправит второй отклик",
     }
 
 
@@ -517,7 +575,7 @@ def test_portal_sites_bridge_carries_the_domain_of_every_source(feed_globals):
         # ATS работодателей: общего сайта-витрины у источника нет, подпись — имя платформы
         "greenhouse": "greenhouse.io",
         "ashby":      "ashbyhq.com",
-        "devitjobs":  "devitjobs.uk",
+        "devitjobs":  "devitjobs.com",
         "habr":       "career.habr.com",
         "djinni":     "djinni.co",
         "weworkremotely": "weworkremotely.com",

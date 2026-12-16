@@ -11,6 +11,7 @@
 ```python
 data_file: Path        DATA_FILE     -> ../data/vacancies_raw.json
 fx_file:   Path        FX_FILE       -> ../data/fx_rates.json
+snapshot_dir: Path     SNAPSHOT_DIR  -> ../data/snapshots
 pg_dsn:    dict        PGHOST        -> localhost
                        PGPORT        -> 5433
                        PGDATABASE    -> hh
@@ -35,6 +36,15 @@ mssql_dsn: dict        MSSQL_HOST    -> localhost
 `etl/config.py::FX_DEFAULT`, посчитанный от каталога пакета `etl`, там указал бы не туда.
 Файла нет или он битый -> предупреждение `[etl] FX: ...`, рублёвые колонки пустые,
 **прогон продолжается**: курсы — чужие данные, и деградация по ним graceful.
+
+**`SNAPSHOT_DIR` (с 16.12.2026)** — куда Airflow материализует снимок входа на `run_id`
+(`etl/snapshot.py`). Это не рабочий вход конвейера: каждая `load_*`-таска читает именно
+снимок, а не `DATA_FILE`/`FX_FILE` напрямую. В контейнере задан явно
+(`/opt/airflow/logs/snapshots`) и лежит на томе `airflow-logs`, потому что `/opt/airflow/data`
+смонтирован `:ro`. Хостовый дефолт — `../data/snapshots` (каталог под общим `data/`
+в `.gitignore`). Один снимок на запуск не даёт трём задачам загрузить разные срезы,
+если хост заменит экспорт между ними; после успешной сверки каталог удаляется, после
+упавшей — остаётся для разбора.
 
 **`DATA_FILE` в Airflow — это ДРУГОЙ путь.** В контейнерах он равен
 `/opt/airflow/data/vacancies_raw.json`, и за этим путём стоит не `../data`, а

@@ -24,6 +24,8 @@ from typing import Any
 
 from hrwork.config import (
     HIMALAYAS_BATCH_PAUSE,
+    HIMALAYAS_EMPTY_CHUNK_PAUSE,
+    HIMALAYAS_EMPTY_CHUNK_RETRIES,
     HIMALAYAS_MAX_PAGES,
     HIMALAYAS_PAGE_CONCURRENCY,
     log,
@@ -54,6 +56,9 @@ class HimalayasCfg:
     batch_pause: float = HIMALAYAS_BATCH_PAUSE
     # Перепроверки пустой страницы тут больше нет: политика общая (base.EMPTY_PAGE_RETRY),
     # а сам цикл — в base.get_page_with_empty_retry.
+    # Перезапрос ЦЕЛОЙ пачки, если она пуста при заявленном totalCount (троттлинг).
+    empty_chunk_retries: int = HIMALAYAS_EMPTY_CHUNK_RETRIES
+    empty_chunk_pause: float = HIMALAYAS_EMPTY_CHUNK_PAUSE
 
 
 CFG = HimalayasCfg()
@@ -144,7 +149,12 @@ class HimalayasSource(Source):
     name = "himalayas"
 
     def __init__(self, **_: Any) -> None:
-        pass
+        # Заявленный порталом общий размер выдачи. Нужен, чтобы отличить честный конец
+        # от троттлинга: пустая пачка при totalCount больше собранного — не конец.
+        self._declared_total = 0
+        # Срез неполон (обход остановлен раньше заявленного total или упёрся в лимит).
+        # Оркестратор сбора читает флаг и помечает источник degraded, а не «ok».
+        self.partial_error: str | None = None
 
     async def _fetch_once(self, offset: int) -> list[dict[str, Any]]:
         headers = {"User-Agent": BROWSER_UA, "Accept": "application/json"}
@@ -155,6 +165,9 @@ class HimalayasSource(Source):
         try:
             payload: dict[str, Any] = json.loads(out.decode("utf-8", "replace"))
             jobs: list[dict[str, Any]] = payload.get("jobs") or []
+            total = payload.get("totalCount")
+            if isinstance(total, int) and not isinstance(total, bool) and total > 0:
+                self._declared_total = max(self._declared_total, total)
             return jobs
         except json.JSONDecodeError as e:
             log.debug("himalayas offset={}: {}", offset, e)
@@ -173,6 +186,8 @@ class HimalayasSource(Source):
             lambda: self._fetch_once(offset), f"offset={offset}", source="himalayas")
 
     async def collect(self) -> list[VacancyRecord]:
+        self._declared_total = 0
+        self.partial_error = None
         first = await self._get_page(0)
         if not first:
             log.warning("himalayas: первая страница пуста — источник недоступен")
@@ -213,6 +228,7 @@ class HimalayasSource(Source):
         _take(first)
         page = 1
         exhausted = False
+        empty_retries = 0
         while page < CFG.max_pages:
             offsets = [(page + i) * CFG.page_size
                        for i in range(CFG.page_conc)
@@ -220,9 +236,24 @@ class HimalayasSource(Source):
             chunks = await asyncio.gather(*(self._get_page(o) for o in offsets))
             for c in chunks:
                 _take(c)
-            if any(not c for c in chunks):       # пусто ПОСЛЕ перепроверок — выдача кончилась
+            if any(not c for c in chunks):
+                # Пустая пачка при заявленном totalCount — это ещё не конец выдачи: портал
+                # отдаёт пустые страницы под троттлингом, и 6 параллельных запросов упираются
+                # в него одновременно (15.12.2026: встал на 5780 из 123 503, а offset=5780
+                # сразу после прогона отдавал данные). Ждём и перезапрашиваем ПАЧКУ целиком.
+                if (self._declared_total and raw_total < self._declared_total
+                        and empty_retries < CFG.empty_chunk_retries):
+                    empty_retries += 1
+                    log.warning(
+                        "himalayas: пустая пачка на offset={} при заявленных {} и собранных "
+                        "{} — считаем троттлингом, повтор {}/{} через {:.0f}с",
+                        offsets[0], self._declared_total, raw_total, empty_retries,
+                        CFG.empty_chunk_retries, CFG.empty_chunk_pause)
+                    await asyncio.sleep(CFG.empty_chunk_pause)
+                    continue
                 exhausted = True
                 break
+            empty_retries = 0
             page += len(offsets)
             # Пауза между пачками: без неё портал уходил в троттлинг примерно на 1900-м
             # запросе. Дешевле подождать, чем недособрать 60 % выдачи.
@@ -236,4 +267,12 @@ class HimalayasSource(Source):
             log.warning("himalayas: обход УПЁРСЯ В ЛИМИТ {} страниц, выдача НЕ исчерпана — "
                         "часть вакансий не собрана. Поднять: HIMALAYAS_MAX_PAGES",
                         CFG.max_pages)
+            self.partial_error = (
+                f"обход упёрся в лимит {CFG.max_pages} страниц; собрано {raw_total}"
+                + (f" из {self._declared_total} заявленных" if self._declared_total else ""))
+        elif self._declared_total and raw_total < self._declared_total:
+            self.partial_error = (
+                f"обход остановлен на {raw_total} из {self._declared_total} заявленных записей")
+            log.warning("himalayas: {} — срез источника неполный, его прошлые записи "
+                        "перенесёт мягкий гейт", self.partial_error)
         return out

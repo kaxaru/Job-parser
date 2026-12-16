@@ -5,7 +5,8 @@
 язык и исчерпываемость. `.value`/`.code` = тот же код, что был строкой (диск/лог/wire
 не меняются — как `Schedule.hh_code` в F1).
 
-Транспортные состояния воркера (busy / no-session / queued / error / taken) — отдельный
+Транспортные состояния воркера (busy / no-session / queued / error / taken, плюс
+pending / running / unknown для операции тёплого воркера) — отдельный
 концепт «состояние доставки» (браузер/сессия/очередь), поэтому у них СВОЙ тип
 (`TransportStatus`), а не члены `ApplyOutcome`. Именованы 22.09.2026 (аудит `2026-09-22-quality.md`,
 §3.2): до этого жили строками в `server.py::_apply_post` и в `src/feed/main.js::APPLY_LABELS`,
@@ -40,6 +41,9 @@ class TransportStatus(Enum):
     NO_SESSION = "no-session"  # нет/протухла сессия HH
     TAKEN = "taken"            # вакансию уже взял другой аккаунт (RFC-004)
     ERROR = "error"            # наша ошибка на пути отклика
+    PENDING = "pending"        # операция принята, ждёт браузер (клика ещё не было)
+    RUNNING = "running"        # браузер начал отклик, результат ещё не получен
+    UNKNOWN = "unknown"        # ответ не пришёл за отведённое время; повтор не создаёт отправку
 
     @property
     def code(self) -> str:
@@ -62,6 +66,13 @@ APPLY_LABELS: dict[str, str] = {
     TransportStatus.NO_SESSION.code: "⚠ нет сессии — hh.py autoclick --login",
     TransportStatus.TAKEN.code: "🚫 вакансию уже взял другой аккаунт",
     TransportStatus.ERROR.code: "⚠ ошибка",
+    # Операция тёплого воркера сервера (P1.8): клиент видит, ждёт ли его задание очереди,
+    # уже ли начат необратимый клик, либо исход потерян по таймауту. Три разные судьбы —
+    # три подписи: по ним пользователь решает, повторять ли запрос (безопасно: тот же
+    # operation_id вернёт состояние, а не создаст второй отклик).
+    TransportStatus.PENDING.code: "⏳ в очереди воркера — отклик ещё не отправлен",
+    TransportStatus.RUNNING.code: "⏳ отклик выполняется — результат ещё неизвестен",
+    TransportStatus.UNKNOWN.code: "⚠ исход неизвестен — повтор не отправит второй отклик",
 }
 
 

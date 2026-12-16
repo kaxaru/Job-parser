@@ -31,7 +31,6 @@ from hrwork.application.apply import (
     account_session,
     browser,
     cover,
-    hh_sync,
     selectors,
     taken,
 )
@@ -47,7 +46,8 @@ from hrwork.application.apply.candidates import (
 from hrwork.application.apply.chat import chat
 from hrwork.application.apply.forms.form_status import skippable_form_ids
 from hrwork.application.apply.outcome import ApplyChannel, ApplyOutcome, VacancyMark
-from hrwork.application.apply.runtime import bump_state, lock, quota, watchdog
+from hrwork.application.apply.runtime import attempts, bump_state, lock, quota, watchdog
+from hrwork.application.apply.runtime.budget import ApplyBudget
 from hrwork.application.apply.runtime.quota import DAILY_CAP_DEFAULT
 from hrwork.application.apply.runtime.store import store
 from hrwork.config import (
@@ -62,6 +62,7 @@ from hrwork.infrastructure.storage import vacancy_repository
 
 # ── Отклик: параметры батча (отбор кандидатов -> candidates.pick_candidates) ──
 APPLY_LIMIT_DEFAULT = 10                                 # откликов за один запуск
+RESPONSE_BUTTON_TIMEOUT_MS = 8_000
 APPLY_PAUSE = (4.0, 9.0)   # пауза между откликами, сек — не долбим HH очередями
 POOL_MULT = 5              # пул кандидатов = eff × POOL_MULT (запас на пропуски: опросник/архив/уже)
 
@@ -173,6 +174,8 @@ def apply_one(page: Any, cand: Candidate, cover_text: str = "",
       SKIP — откликнуться НЕЛЬЗЯ: архив, внешний сайт, опросник, страница не открылась;
       UNCONFIRMED — клик был, подтверждения нет (потолок 24ч HH либо `disabled` сабмит)."""
     if not browser._goto(page, cand.url):
+        if browser.is_captcha(page):
+            return ApplyOutcome.CAPTCHA
         # Навигация не подтверждена: открыт НЕ запрошенный документ (или страница не доехала).
         # Клика и чтения карточки нет: после неудачного `page.goto` в DOM остаётся ПРЕДЫДУЩАЯ
         # вакансия, и её «кнопка есть/нет»/«чат» приписались бы cand — ложное ALREADY или
@@ -189,7 +192,7 @@ def apply_one(page: Any, cand: Candidate, cover_text: str = "",
         return ApplyOutcome.CAPTCHA
     btn = page.locator('[data-qa="vacancy-response-link-top"]').first
     try:
-        btn.wait_for(timeout=8_000)
+        btn.wait_for(timeout=RESPONSE_BUTTON_TIMEOUT_MS)
     except Exception:
         # кнопки «Откликнуться» нет — уже откликались, архив или что-то ещё
         if page.locator('[data-qa="vacancy-response-link-view-topic"]').count():
@@ -207,6 +210,8 @@ def apply_one(page: Any, cand: Candidate, cover_text: str = "",
         # опросников на HH было неотличимо от «просто мало откликов» (аудит 08.08.2026).
         log.info("{}: отклик с опросником — в форм-очередь", cand.id)
         return ApplyOutcome.FORM
+    # На HH уже этот клик может отправить отклик без модального окна.
+    attempts.reserve(cand.id)
     btn.click()
     # модалка «вакансия в другом городе/стране»
     with contextlib.suppress(Exception):
@@ -215,29 +220,35 @@ def apply_one(page: Any, cand: Candidate, cover_text: str = "",
     # data-qa=task-question). При FORMS_LLM=1 — заполняем анкету inline (часть отклика);
     # иначе / при пробеле извлечения — в форм-очередь (человек), не ждём бюджет подтверждения.
     page.wait_for_timeout(1_500)
+    if browser.is_captcha(page):
+        return ApplyOutcome.CAPTCHA
     has_form = False
     with contextlib.suppress(Exception):
         has_form = bool("/applicant/vacancy_response" in page.url
                         and page.locator('[data-qa="task-question"], textarea[name^="task_"]').count())
     if has_form or is_survey:
+        # Форма с вопросами требует отдельного submit; его резервирует try_autofill.
+        attempts.release(cand.id)
         if not FORMS_ENABLED:
             log.info("{}: отклик с вопросами работодателя — в форм-очередь", cand.id)
             return ApplyOutcome.FORM
         from hrwork.application.apply.forms import forms
-        if not forms.try_autofill(page, cand):                 # пробел/пусто -> в очередь (человек)
-            return ApplyOutcome.FORM
-        # try_autofill заполнил и нажал «Откликнуться» -> верифицируем общим блоком ниже
+        return forms.try_autofill(page, cand, cover_mode)
     else:
         _fill_letter_if_required(page, cand, cover_text, cover_mode)
         with contextlib.suppress(Exception):        # обычный отклик — ОДИН локатор, не перебор!
             page.locator(selectors.RESPONSE_SUBMIT).first.click(timeout=3_000)
     if selectors.wait_response_confirmed(page):
         return ApplyOutcome.APPLIED
+    if browser.is_captcha(page):
+        return ApplyOutcome.CAPTCHA
     diag = _submit_diag(page)           # ДО перезагрузки: после неё страница уже другая
     if _confirmed_after_reload(page, cand.url):
         log.info("{}: подтверждение не пришло за {}с ({}), но после перезагрузки вакансия "
                  "показывает отклик — засчитан", cand.id, selectors.CONFIRM_BUDGET_S, diag)
         return ApplyOutcome.APPLIED
+    if browser.is_captcha(page):
+        return ApplyOutcome.CAPTCHA
     log.warning("{}: отклик НЕ подтверждён за {}с — {}", cand.id, selectors.CONFIRM_BUDGET_S, diag)
     return ApplyOutcome.UNCONFIRMED
 
@@ -259,12 +270,13 @@ def _confirmed_after_reload(page: Any, url: str) -> bool:
     ждём кнопку ИЛИ маркер до 8 с — то же ожидание, что у распознавания «уже откликались» на
     входе в `apply_one`."""
     try:
-        browser._goto(page, url)
+        if not browser._goto(page, url):
+            return False
     except Exception:
         return False
     with contextlib.suppress(Exception):
         page.locator(f'{selectors.RESPONSE_DONE_MARKER}, '
-                     '[data-qa="vacancy-response-link-top"]').first.wait_for(timeout=8_000)
+                     '[data-qa="vacancy-response-link-top"]').first.wait_for(timeout=RESPONSE_BUTTON_TIMEOUT_MS)
     return selectors.response_confirmed(page)
 
 
@@ -377,40 +389,16 @@ _POOL_WATCH_REASONS = frozenset({
 
 
 def _apply_batch(page: Any, apply_limit: int | None, daily_cap: int,
-                 cover_mode: str = "template") -> int:
-    """Разослать отклики с сопроводительным письмом, с учётом ДВУХ потолков HH: дневного
-    (~200/сутки) и скользящих 24ч (~45, config.HH_APPLY_ROLLING_CAP — эмпирика, HH её не
-    документирует). Эффективный лимит запуска = min(apply_limit, дневной_остаток, остаток
-    окна) — так N мелких запусков за день суммарно не превышают cap (идемпотентно: счётчик в
-    apply_quota.json, дубли режет marks.json), а прогон не кликает в стену, где HH уже не
-    подтверждает отклики. Письмо: шаблон или LLM (cover_mode)."""
-    used = hh_sync._reconciled_today()
-    remaining = max(0, daily_cap - used)
-    eff = min(apply_limit or APPLY_LIMIT_DEFAULT, remaining)
-    if eff <= 0:
-        log.info("Дневной лимит откликов исчерпан: {}/{} — пропускаю отклики", used, daily_cap)
+                 cover_mode: str = "template", *, budget: ApplyBudget | None = None) -> int:
+    """Один бюджет на потенциальные отправки батча и последующего дренажа."""
+    if budget is None:
+        budget = ApplyBudget.open(daily_cap, HH_APPLY_ROLLING_CAP,
+                                  APPLY_LIMIT_DEFAULT if apply_limit is None else apply_limit)
+    eff = budget.remaining
+    if not budget.available:
         return 0
 
-    # Второй потолок HH — скользящие сутки (config.HH_APPLY_ROLLING_CAP). Дневная квота выше
-    # его НЕ видит: 23.09.2026 счётчик показывал 189 свободных из 200, а HH уже не подтверждал
-    # ни один отклик — прогон прошёл 33 вакансии впустую. Считаем по журналу (он и про вчерашний
-    # вечер знает, в отличие от apply_quota.json) и урезаем ЦЕЛЬ прогона остатком окна: кликать
-    # в стену дороже, чем не добрать откликов, — каждый клик это бот-сигнал.
-    rolling = quota.applied_in_window(store.applied_log())
-    room = max(0, HH_APPLY_ROLLING_CAP - rolling)
-    if room <= 0:
-        log.error("За скользящие {}ч откликов {} (потолок HH ~{}) — выше него HH не подтверждает "
-                  "отклики. Прогон НЕ начинаю: пустая серия кликов = бот-сигналы. Окно "
-                  "(журнал applied_log.jsonl) просядет само; пул подхватит следующий слот.",
-                  quota.ROLLING_WINDOW_H, rolling, HH_APPLY_ROLLING_CAP)
-        return 0
-    if room < eff:
-        log.warning("Окно {}ч: откликов {} из {} — цель прогона урезана до {}",
-                    quota.ROLLING_WINDOW_H, rolling, HH_APPLY_ROLLING_CAP, room)
-        eff = room
-
-    # eff — целевое число УСПЕШНЫХ откликов; пропуски (внешний/уже-откликнутые) его НЕ тратят.
-    # Берём пул с запасом (×POOL_MULT) и идём по нему, пока не наберём eff.
+    # Берём пул с запасом: архивы и незаполненные опросники не расходуют бюджет.
     # Вакансии-опросники исключаем ПО ФОРМ-ОЧЕРЕДИ (не через marks): бот их не заполняет,
     # а без исключения очередь упиралась в них каждый прогон.
     # Пропускаем не всю форм-очередь, а только те анкеты, что ещё имеют смысл пропускать:
@@ -432,9 +420,8 @@ def _apply_batch(page: Any, apply_limit: int | None, daily_cap: int,
     inputs = ab_split.pool_inputs(split)
     stats: dict[str, int] = {}
     pool = pick_candidates(records, inputs, eff * POOL_MULT, form_ids=forms, stats=stats)
-    log.info("Пул кандидатов [{}]: {} (цель {} новых откликов, дневной остаток {}/{}, "
-             "опросников пропущено: {}, письмо: {})",
-             ACCOUNT.code, len(pool), eff, remaining, daily_cap, len(forms), cover_mode)
+    log.info("Пул кандидатов [{}]: {} (лимит попыток {}, опросников пропущено: {}, письмо: {})",
+             ACCOUNT.code, len(pool), eff, len(forms), cover_mode)
     # Отсев RFC-004 — отдельной строкой и только если был: по ней видно в эксплуатации, что
     # сплит, блок-лист и дедуп аккаунтов работают, а не молча съели пул.
     rfc004 = {k: n for k, n in stats.items() if k in _POOL_WATCH_REASONS}
@@ -448,10 +435,11 @@ def _apply_batch(page: Any, apply_limit: int | None, daily_cap: int,
     letters_failed = 0                 # писем НЕ доставлено (в сводку: отклик ушёл без письма)
     streak = 0                         # ПОДРЯД идущих пропусков — детектор блокировки
     unconfirmed = 0                    # попыток без подтверждения HH за прогон (в сводку)
-    unconfirmed_streak = 0             # ПОДРЯД идущих таких попыток — упор в потолок HH
     for cand in pool:
-        if len(applied) >= eff:        # набрали нужное число НОВЫХ откликов — стоп
+        if not budget.available:
             break
+        if cand.id in budget.blocked:
+            continue
         # RFC-004: пул собран минуты назад, а другой аккаунт или ручной клик в ленте мог занять
         # вакансию за это время. Проверка ПЕРЕД кликом, с диска; в серию пропусков не идёт —
         # это не признак холостого прогона. Только у основного: acc2 — приоритетный, никем не
@@ -464,6 +452,13 @@ def _apply_batch(page: Any, apply_limit: int | None, daily_cap: int,
             status = apply_one(page, cand, cover_mode=cover_mode)
         except Exception as e:
             log.warning("{} ({}): {}", cand.name, cand.id, e)
+            if attempts.pending(cand.id):
+                status = ApplyOutcome.UNCONFIRMED
+            if browser.is_captcha(page):
+                status = ApplyOutcome.CAPTCHA
+        budget.record(status)
+        if status in (ApplyOutcome.APPLIED, ApplyOutcome.UNCONFIRMED, ApplyOutcome.ALREADY):
+            budget.blocked.add(cand.id)
         if status is ApplyOutcome.APPLIED:
             applied[cand.id] = VacancyMark.APPLIED.code
             # marks/квоту/журнал пишем СРАЗУ (как feed-путь _apply_one_vacancy), а не в конце батча:
@@ -505,15 +500,15 @@ def _apply_batch(page: Any, apply_limit: int | None, daily_cap: int,
             skipped += 1
             streak += 1
             unconfirmed += 1
-            unconfirmed_streak += 1
-            log.info("Пропуск: {}  {}", cand.name, cand.url)   # причину пишет apply_one выше
-            if unconfirmed_streak >= APPLY_UNCONFIRMED_STREAK_MAX:
+            log.info("Пропуск: {}  {}", cand.name, cand.url)
+            if budget.streak >= APPLY_UNCONFIRMED_STREAK_MAX:
+                budget.stopped = True
                 log.error("{} попыток ПОДРЯД не подтвердились (клик был, ответа HH нет) — прогон "
                           "ОСТАНОВЛЕН. За скользящие {}ч откликов {} (потолок HH ~{}): похоже, "
                           "упёрлись в него; если число далеко от потолка — дело в форме отклика "
                           "(залипший disabled сабмит), причины отказов строками выше. Окно: "
                           "hh.py autoclick --dry-pool; сессия: hh.py autoclick --login",
-                          unconfirmed_streak, quota.ROLLING_WINDOW_H,
+                          budget.streak, quota.ROLLING_WINDOW_H,
                           quota.applied_in_window(store.applied_log()), HH_APPLY_ROLLING_CAP)
                 break
         else:
@@ -522,6 +517,7 @@ def _apply_batch(page: Any, apply_limit: int | None, daily_cap: int,
             # причину пишет apply_one строкой выше — здесь только сам факт и вакансия
             log.info("Пропуск: {}  {}", cand.name, cand.url)
             if streak >= APPLY_SKIP_STREAK_MAX:
+                budget.stopped = True
                 # Длинная серия пропусков — сигнал, что прогон идёт вхолостую. Дальше идти
                 # вредно: если причина в аккаунте, каждая карточка — ещё один бот-сигнал
                 # (та же логика, что у капча-гейта выше).
@@ -541,12 +537,6 @@ def _apply_batch(page: Any, apply_limit: int | None, daily_cap: int,
                           "предохранитель APPLY_UNCONFIRMED_STREAK_MAX. Сессию проверить: "
                           "hh.py autoclick --login", streak)
                 break
-        if status is ApplyOutcome.APPLIED:
-            # Только отклик доказывает, что поток HH жив. FORM/ALREADY НИЧЕГО не отправили, и
-            # сброс ими серии значил бы «после каждого опросника кликаем в стену ещё пять раз»
-            # (P1.5). Серию пропусков FORM/ALREADY по-прежнему снимают: они не признак
-            # блокировки аккаунта.
-            unconfirmed_streak = 0
         if status not in (ApplyOutcome.SKIP, ApplyOutcome.UNCONFIRMED):
             streak = 0                 # любой не-пропуск снимает подозрение
         time.sleep(random.uniform(*APPLY_PAUSE))
@@ -638,17 +628,28 @@ def run(options: RunOptions) -> None:
                 log.info("Поднятие резюме: кулдаун (поднимали {:.1f}ч назад, лимит HH раз в {}ч) "
                          "— пропускаю", since or 0.0, bump_state.BUMP_COOLDOWN_H)
             if options.do_apply:
+                if browser.is_captcha(page):
+                    log.error("HH показал капчу перед откликами, прогон остановлен")
+                    return
                 _sync_applied_from_chats(ctx, page)   # реконсиляция marks (cookie-only)
-                _apply_batch(page, options.apply_limit, options.daily_cap, options.cover_mode)
-                _drain_pending(page, options.daily_cap, options.cover_mode)  # дожать из ленты (26+)
-                _VACANCY_META.clear()   # снимок реестра жил ради батча и дренажа (аудит §5)
+                _run_applications(page, options)
         finally:
+            _VACANCY_META.clear()
             with contextlib.suppress(Exception):
                 ctx.close()
 
 
+def _run_applications(page: Any, options: RunOptions) -> None:
+    limit = APPLY_LIMIT_DEFAULT if options.apply_limit is None else options.apply_limit
+    budget = ApplyBudget.open(options.daily_cap, HH_APPLY_ROLLING_CAP, limit)
+    _apply_batch(page, limit, options.daily_cap, options.cover_mode, budget=budget)
+    if budget.available:
+        _drain_pending(page, options.daily_cap, options.cover_mode, budget=budget)
+
+
 def _apply_one_vacancy(page: Any, vid: str, url: str, cover_text: str,
-                       name: str = "", employer: str = "") -> dict[str, Any]:
+                       name: str = "", employer: str = "", *,
+                       budget: ApplyBudget | None = None) -> dict[str, Any]:
     """Отклик + письмо для ОДНОЙ вакансии на уже открытой странице (переиспользуемо воркером).
     Пишет marks/quota/форм-очередь.
 
@@ -674,8 +675,21 @@ def _apply_one_vacancy(page: Any, vid: str, url: str, cover_text: str,
         # запись не вернётся в очередь и не будет пробоваться каждый прогон.
         log.warning("{}: работодатель «{}» в блок-листе — отклик не отправлен", vid, cand.employer)
         return {"status": ApplyOutcome.SKIP.code, "letter": False}
+    if budget is None:
+        budget = ApplyBudget.open(store.daily_cap(), HH_APPLY_ROLLING_CAP)
+    if vid in budget.blocked:
+        status = ApplyOutcome.UNCONFIRMED if attempts.pending(vid) else ApplyOutcome.ALREADY
+        return {"status": status.code, "letter": False}
+    if not budget.available:
+        return {"status": "error", "error": "Лимит отправок исчерпан", "letter": False}
     result = {"status": "error", "letter": False}
-    st = apply_one(page, cand, cover_text=cover_text)
+    try:
+        st = apply_one(page, cand, cover_text=cover_text)
+    except Exception:
+        if not attempts.pending(vid):
+            raise
+        log.exception("{}: ошибка после возможной отправки, требуется сверка", vid)
+        st = ApplyOutcome.CAPTCHA if browser.is_captcha(page) else ApplyOutcome.UNCONFIRMED
     result["status"] = st.code                   # wire-строка (тот же код) для ответа /api/apply
     if st is ApplyOutcome.APPLIED:
         # та же единая точка, что у крон-батча и форм-дренажа (аудит 22.09.2026, §1).
@@ -696,56 +710,15 @@ def _apply_one_vacancy(page: Any, vid: str, url: str, cover_text: str,
     return result
 
 
-def _drain_pending(page: Any, daily_cap: int, cover_mode: str = "template") -> int:
-    """Дренаж очереди ожидания (apply_pending.json): вакансии, что лента добавила, пока
-    браузер был занят. Владелец браузера (крон после батча / воркер) дожимает их —
-    так клик «в фоне» при занятом кроне становится 26-й вакансией. Уважает ОБА потолка HH:
-    дневной (`daily_cap`) и скользящие сутки (`HH_APPLY_ROLLING_CAP` — иначе дренаж
-    досылал бы клики в стену уже после того, как батч в неё упёрся).
-    Возвращает число РЕАЛЬНО отправленных откликов.
-
-    ПОЛИТИКА ВОССТАНОВЛЕНИЯ (аудит 08.08.2026, находка 5). `pop_pending` снимает запись с диска
-    ДО обработки, и до этой правки вызов был обёрнут в `contextlib.suppress(Exception)`, результат
-    игнорировался, а `n` рос безусловно. Любая НАША ошибка (TypeError в build_cover, смена DOM)
-    съедала запись молча и рапортовала «+1 доп. отклик» — систематическая ошибка выела бы всю
-    очередь за один прогон, не оставив следа.
-
-    * ВЫПОЛНЕНО ЦЕЛИКОМ — исход дошёл до `_apply_one_vacancy`: applied/already/form/skip. Запись
-      обработана, обратно НЕ возвращается. Skip не возвращаем сознательно: архив и внешний сайт
-      не станут живыми от повтора, а каждая новая попытка — ещё один бот-сигнал HH.
-    * ЧАСТИЧНО — исключение до или во время обработки: запись возвращается в КОНЕЦ очереди
-      (`store.requeue_pending`, поля сохраняются целиком), прогон идёт к следующей.
-    * ПОВТОР БЕЗОПАСЕН: если отклик успел уйти, а упали мы на журналировании, следующая попытка
-      получит от HH ветку ALREADY (кнопка заменена на «Чат») — дубля работодателю не будет.
-    * КРУГ НЕ ЗАМКНЁТСЯ: каждый id пробуем не более одного раза за прогон (`seen`); встретили
-      возвращённую запись второй раз — очередь прокручена, выходим.
-    * КАПЧА — запись возвращаем и дренаж рвём: под капчей следующие клики только вредят.
-    * UNCONFIRMED (клик был, ответа HH нет) — запись НЕ возвращаем по той же причине, что и
-      SKIP: повтор после упора в потолок окна — ещё один бот-сигнал, а реально ушедший отклик
-      следующий прогон всё равно увидит как ALREADY. Серию ведём и рвём дренаж на
-      `APPLY_UNCONFIRMED_STREAK_MAX` — тем же предохранителем и с той же диагностикой, что
-      `_apply_batch`: до этого дренаж после батча продолжал кликать в стену (P1.5).
-
-    НАБЛЮДАЕМОСТЬ: строка «Очередь ленты: обработано N, откликов +K, возвращено R, осталось Q,
-    без подтверждения U». Систематическая поломка = R>0 при неубывающем Q от прогона к прогону."""
-    applied = returned = unconfirmed = 0   # returned — сколько записей легло обратно в очередь
-    unconfirmed_streak = 0        # ПОДРЯД «клик был, ответа HH нет» — упор в потолок окна
-    # Место в скользящем окне HH тратит КАЖДЫЙ клик, а не только подтверждённый отклик:
-    # неподтверждённая попытка — либо уже упор в потолок, либо принятый HH клик, которого
-    # журнал ещё не видел (дожурналит синк). Считать остаток по одним APPLIED значило бы после
-    # первого же UNCONFIRMED сверяться с устаревшей цифрой и досылать клики в стену.
-    window_used = 0
-    # Остаток скользящего окна на входе в дренаж. Именно ОСТАТОК, а не проверка «дошли до
-    # потолка»: окно общее у батча и дренажа, и батч мог уже съесть его целиком.
-    rolling_room = max(0, HH_APPLY_ROLLING_CAP - quota.applied_in_window(store.applied_log()))
-    if rolling_room <= 0:
-        log.warning("Очередь ленты НЕ дренажирую: за скользящие {}ч откликов {} (потолок HH ~{})",
-                    quota.ROLLING_WINDOW_H, quota.applied_in_window(store.applied_log()),
-                    HH_APPLY_ROLLING_CAP)
-        return 0
+def _drain_pending(page: Any, daily_cap: int, cover_mode: str = "template", *,
+                   budget: ApplyBudget | None = None) -> int:
+    """Задание сохраняется до результата. После сбоя резерв запрещает повторный клик."""
+    if budget is None:
+        budget = ApplyBudget.open(daily_cap, HH_APPLY_ROLLING_CAP)
+    applied = returned = unconfirmed = 0
     seen: set[str] = set()
-    while store.applied_today() < daily_cap and window_used < rolling_room:
-        rec = store.pop_pending()
+    while budget.available:
+        rec = store.claim_pending()
         if not rec:
             break
         vid = str(rec.get("id"))
@@ -753,12 +726,19 @@ def _drain_pending(page: Any, daily_cap: int, cover_mode: str = "template") -> i
             store.requeue_pending(rec)
             break
         seen.add(vid)
+        if vid in budget.blocked:
+            # Факт в журнале или резерв на сверке — повторная отправка не нужна.
+            store.finish_pending(vid)
+            continue
         try:
             text = rec.get("cover") or cover.build_cover(
                 Candidate(id=vid, name=rec.get("name") or vid, url=""), cover_mode)
             res = _apply_one_vacancy(page, vid, rec.get("url", ""), text,
-                                     rec.get("name", ""), rec.get("employer", ""))
+                                     rec.get("name", ""), rec.get("employer", ""), budget=budget)
         except Exception as e:
+            if attempts.pending(vid):
+                log.exception("{}: прервана фиксация, очередь сохранена до сверки", vid)
+                break
             returned += 1
             left = store.requeue_pending(rec)
             log.error("Очередь ленты: {} НЕ обработана ({}: {}) — возвращена в очередь, в ней {}",
@@ -766,35 +746,23 @@ def _drain_pending(page: Any, daily_cap: int, cover_mode: str = "template") -> i
             time.sleep(random.uniform(*APPLY_PAUSE))   # упасть могли уже ПОСЛЕ навигации — не долбим HH
             continue
         status = str(res.get("status") or "")
-        if status == ApplyOutcome.APPLIED.code:
-            applied += 1
-            window_used += 1
-            unconfirmed_streak = 0     # единственный исход, доказывающий, что поток HH жив
-        elif status == ApplyOutcome.CAPTCHA.code:
+        if status == ApplyOutcome.CAPTCHA.code:
             returned += 1          # в счётчик тоже: строка ниже — сигнал здоровья очереди
             store.requeue_pending(rec)
             log.error("Очередь ленты: HH показал капчу — дренаж ОСТАНОВЛЕН, {} возвращена "
                       "в очередь", vid)
             break
+        store.finish_pending(vid)
+        if status == ApplyOutcome.APPLIED.code:
+            applied += 1
+            budget.record(ApplyOutcome.APPLIED)
         elif status == ApplyOutcome.UNCONFIRMED.code:
             unconfirmed += 1
-            unconfirmed_streak += 1
-            window_used += 1       # клик мог съесть место окна — считаем консервативно
-            log.info("Очередь ленты: {} -> {} (в отклики не зачтено)", vid, status)
-            if unconfirmed_streak >= APPLY_UNCONFIRMED_STREAK_MAX:
-                # Тот же предохранитель и та же диагностика, что в `_apply_batch`: без него
-                # дренаж после батча продолжал кликать в стену, уже упёршись в потолок HH.
-                log.error("Очередь ленты: {} попыток ПОДРЯД не подтвердились (клик был, ответа "
-                          "HH нет) — дренаж ОСТАНОВЛЕН. За скользящие {}ч откликов {} (потолок "
-                          "HH ~{}): похоже, упёрлись в него; если число далеко от потолка — дело "
-                          "в форме отклика (залипший disabled сабмит). Окно: hh.py autoclick "
-                          "--dry-pool; сессия: hh.py autoclick --login",
-                          unconfirmed_streak, quota.ROLLING_WINDOW_H,
-                          quota.applied_in_window(store.applied_log()), HH_APPLY_ROLLING_CAP)
+            budget.record(ApplyOutcome.UNCONFIRMED)
+            if budget.streak >= APPLY_UNCONFIRMED_STREAK_MAX:
+                log.error("Очередь ленты: {} попыток подряд без подтверждения, стоп", budget.streak)
                 break
         else:
-            # FORM/ALREADY/SKIP серию НЕ сбрасывают: они ничего не отправили и не доказывают,
-            # что поток HH жив (P1.5).
             log.info("Очередь ленты: {} -> {} (в отклики не зачтено)", vid, status)
         time.sleep(random.uniform(*APPLY_PAUSE))
     if seen:
@@ -802,5 +770,5 @@ def _drain_pending(page: Any, daily_cap: int, cover_mode: str = "template") -> i
                  "осталось {}, без подтверждения {}", len(seen), applied, returned,
                  len(store.pending()), unconfirmed)
     if applied:
-        log.success("Очередь ленты дренажирована: +{} доп. откликов (26+)", applied)
+        log.success("Очередь ленты: подтверждено {} откликов", applied)
     return applied

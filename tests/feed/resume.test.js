@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { matchesResume, resumeMatch } from '../../src/feed/resume.js';
+import { matchesResume, resumeExplain, resumeMatch } from '../../src/feed/resume.js';
 
 /* Профилю нужны только techs/exp_id/remote_any — минимальная фабрика.
    exp_id — доменный КОД грейда (Experience.hh_id), не подпись: подписи из EXP_LABELS
@@ -199,5 +199,106 @@ describe('resumeMatch — две оси: готовность (стек) × же
   });
   it('грейда нет вовсе (arbeitnow / web3) -> нейтральные 12.5', () => {
     assert.equal(resumeMatch({ techs: [], remote_any: false, role: 'Backend' }).exp, 13);
+  });
+});
+
+/* ── Раскрытие «почему такой процент» (IDEA.3) ────────────────────────────────────────
+   Объяснение строится из того же расчёта, что и бейдж: те же слагаемые, те же множители,
+   те же веса навыков. Ожидаемые значения посчитаны по формуле, а не сняты с вывода. */
+describe('resumeExplain — вклад стека, языка и роли, совпадения и пробелы', () => {
+  it('раскладывает 93% на стек, опыт, удалёнку и множители', () => {
+    const v = vac({ techs: ['Python', 'FastAPI', 'Docker', 'PostgreSQL'] });
+    const e = resumeExplain(v);
+    assert.equal(e.pct, 93);
+    assert.equal(e.stack, 53);
+    assert.equal(e.exp, 25);
+    assert.equal(e.remote, 15);
+    assert.equal(e.lang, 1);
+    assert.equal(e.role, 1);
+    assert.equal(Math.round(e.stackRaw * 10), 533);
+    assert.equal(e.expRaw, 25);
+    assert.equal(Math.round(e.covered * 100), 80);
+    assert.equal(e.coreHits, 3);
+    assert.equal(e.coreSat, 3);
+    assert.deepEqual(e.matched, [
+      { tech: 'Python', weight: 1 },
+      { tech: 'FastAPI', weight: 1 },
+      { tech: 'Docker', weight: 0.2 },
+      { tech: 'PostgreSQL', weight: 1 },
+    ]);
+    assert.deepEqual(e.gaps, []);
+    assert.equal(e.langOutcome, 'own');
+    assert.equal(e.langSource, 'techs');
+    assert.deepEqual(e.langFound, ['Python']);
+    assert.deepEqual(e.langOwn, ['Python']);
+    assert.equal(e.expKnown, true);
+    assert.equal(e.expId, 'between1And3');
+    assert.equal(e.roleKnown, true);
+    assert.equal(e.roleName, 'Backend');
+  });
+
+  it('показывает пробелы и чужой язык из названия, не подменяя их стеком', () => {
+    /* covered = 2/4 = 0.5 · ядро 2/3 -> stackF1 = 4/7 -> stack 34.3
+       (34.3 + 25 + 15) · 0.1 · 1 = 7.4 -> 7% */
+    const v = vac({ techs: ['Python', 'FastAPI', 'Java', 'React'],
+                    title_langs: ['C++'] });
+    const e = resumeExplain(v);
+    assert.equal(e.pct, 7);
+    assert.equal(e.stack, 34);
+    assert.equal(e.lang, 0.1);
+    assert.deepEqual(e.matched, [
+      { tech: 'Python', weight: 1 },
+      { tech: 'FastAPI', weight: 1 },
+    ]);
+    assert.deepEqual(e.gaps, ['Java', 'React']);
+    assert.equal(e.coreHits, 2);
+    assert.equal(e.langOutcome, 'foreign');
+    assert.equal(e.langSource, 'title');
+    assert.deepEqual(e.langFound, ['C++']);
+    assert.deepEqual(e.langOwn, []);
+  });
+
+  it('«язык не назван» — отдельный исход ×0.5, а не чужой ×0.1', () => {
+    /* stack 48 (два ядра, covered 1, engaged 2/3) + 25 + 15 = 88; 88 · 0.5 = 44 */
+    const e = resumeExplain(vac({ techs: ['PostgreSQL', 'Kafka'], title_langs: [] }));
+    assert.equal(e.pct, 44);
+    assert.equal(e.lang, 0.5);
+    assert.equal(e.langOutcome, 'none');
+    assert.equal(e.langSource, 'none');
+    assert.deepEqual(e.langFound, []);
+    assert.deepEqual(e.langOwn, []);
+    assert.deepEqual(e.matched, [
+      { tech: 'PostgreSQL', weight: 1 },
+      { tech: 'Kafka', weight: 1 },
+    ]);
+  });
+
+  it('свой язык из названия важнее стека и попадает в объяснение с источником', () => {
+    /* Java — чужой язык в стеке, но тайтл называет Python и TypeScript -> ×1. */
+    const v = vac({ techs: ['Java'], title_langs: ['Python', 'TypeScript'] });
+    const e = resumeExplain(v);
+    assert.equal(e.lang, 1);
+    assert.equal(e.langOutcome, 'own');
+    assert.equal(e.langSource, 'title');
+    assert.deepEqual(e.langFound, ['Python', 'TypeScript']);
+    assert.deepEqual(e.langOwn, ['Python']);
+    assert.equal(e.matched.length, 0);
+    assert.deepEqual(e.gaps, ['Java']);
+    assert.equal(e.pct, 40);          /* (0 + 25 + 15) · 1 · 1 */
+  });
+
+  it('роль и грейд вне карты — нейтральные множители с сохранёнными именами', () => {
+    /* 48 + 12.5 + 15 = 75.5 · 0.5 (язык не назван) · 0.5 (роль вне карты) = 18.9 -> 19 */
+    const v = vac({ techs: ['PostgreSQL', 'Kafka'], role: 'Новая роль',
+                    exp_id: 'unknown-grade' });
+    const e = resumeExplain(v);
+    assert.equal(e.pct, 19);
+    assert.equal(e.role, 0.5);
+    assert.equal(e.roleKnown, false);
+    assert.equal(e.roleName, 'Новая роль');
+    assert.equal(e.exp, 13);
+    assert.equal(e.expRaw, 12.5);
+    assert.equal(e.expKnown, false);
+    assert.equal(e.expId, 'unknown-grade');
   });
 });

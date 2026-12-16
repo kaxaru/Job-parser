@@ -11,7 +11,7 @@ import pytest
 from etl import domain
 from etl.config import Settings
 from etl.pipeline import Pipeline, make_warehouse
-from etl.warehouse import Warehouse
+from etl.warehouse import FactSummary, Warehouse
 
 pytestmark = pytest.mark.unit
 
@@ -51,6 +51,18 @@ class FakeWarehouse:
 
     def count(self):
         return self.rows_in_fact
+
+    def summary(self):
+        # Порт требует сводку факта: без неё `isinstance(FakeWarehouse(), Warehouse)`
+        # в тесте соответствия порту стал бы ложным, и тест проверял бы не тот контракт.
+        return FactSummary(
+            rows=len(self.loaded or []),
+            ids_sha256="0" * 64,
+            with_salary_rub=0,
+            salary_min_rub_sum=0,
+            salary_max_rub_sum=0,
+            remote_count=0,
+        )
 
 
 class LosingWarehouse(FakeWarehouse):

@@ -10,6 +10,10 @@
     схлопнуть разные компании в одну вакансию;
   * зарплата у himalayas ГОДОВАЯ (88 % записей), а весь домен считает вилку месячной.
 """
+import asyncio
+import dataclasses
+import json
+
 import pytest
 
 from hrwork.domain.experience import Experience
@@ -158,3 +162,78 @@ def test_himalayas_no_restrictions_uses_the_shared_remote_label():
 
 def test_himalayas_is_always_remote():
     assert himalayas._normalize(_him()).vacancy.schedule is Schedule.REMOTE
+
+
+# ── Полнота обхода: totalCount против пустой пачки (P1.10) ─────────────────────────────
+
+def test_himalayas_remembers_declared_total_for_completeness(monkeypatch):
+    """Портал заявляет totalCount=123503, а обход 15.12.2026 встал на 5780: без этого
+    поля пустая пачка неотличима от честного конца выдачи."""
+    async def fake_fetch(url, **kw):
+        return json.dumps({"jobs": [_him()], "totalCount": 123_503}).encode()
+
+    monkeypatch.setattr(himalayas, "fetch_bytes", fake_fetch)
+    src = himalayas.HimalayasSource()
+
+    assert len(asyncio.run(src._get_page(0))) == 1
+    assert src._declared_total == 123_503
+
+
+def _himalayas_cfg(**over):
+    return dataclasses.replace(himalayas.CFG, page_conc=1, max_pages=10,
+                               batch_pause=0.0, empty_chunk_pause=0.0, **over)
+
+
+def _card(slug):
+    return _him(guid=f"https://himalayas.app/companies/acme/jobs/{slug}")
+
+
+def test_himalayas_retries_a_whole_empty_chunk_while_total_says_more(monkeypatch):
+    """Пустая пачка при недоборе объявленного totalCount — троттлинг, а не конец.
+    После паузы пачка перезапрашивается, и собранное не теряется."""
+    monkeypatch.setattr(himalayas, "CFG", _himalayas_cfg(empty_chunk_retries=1))
+    src = himalayas.HimalayasSource()
+    first = _card("first-1")
+    delayed = _card("delayed-2")
+    calls = []
+    seen_twenties = 0
+
+    async def fake_page(offset):
+        nonlocal seen_twenties
+        calls.append(offset)
+        if offset == 0:
+            src._declared_total = 2
+            return [first]
+        if offset == 20:
+            seen_twenties += 1
+            return [delayed] if seen_twenties == 2 else []
+        return []
+
+    monkeypatch.setattr(src, "_get_page", fake_page)
+
+    out = asyncio.run(src.collect())
+
+    assert calls == [0, 20, 20, 40]
+    assert [r.vacancy.id for r in out] == [
+        "himalayas_first-1", "himalayas_delayed-2"]
+    assert src.partial_error is None
+
+
+def test_himalayas_marks_the_slice_incomplete_when_retries_are_exhausted(monkeypatch):
+    """Если пауза не помогла, источник обязан сказать, что срез неполный: пустая пачка
+    при totalCount больше собранного не должна выглядеть как успешный конец выдачи."""
+    monkeypatch.setattr(himalayas, "CFG", _himalayas_cfg(empty_chunk_retries=0))
+    src = himalayas.HimalayasSource()
+
+    async def fake_page(offset):
+        if offset == 0:
+            src._declared_total = 5
+            return [_card("only-1")]
+        return []
+
+    monkeypatch.setattr(src, "_get_page", fake_page)
+
+    out = asyncio.run(src.collect())
+
+    assert [r.vacancy.id for r in out] == ["himalayas_only-1"]
+    assert src.partial_error == "обход остановлен на 1 из 5 заявленных записей"

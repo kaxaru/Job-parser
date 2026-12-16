@@ -1,7 +1,8 @@
 """Адаптеры хранилищ (Ports & Adapters)."""
-from .base import Warehouse
+from .base import FactSummary, Warehouse
 from .clickhouse import ClickHouseWarehouse
 from .mssql import MSSQLWarehouse
 from .postgres import PostgresWarehouse
 
-__all__ = ["ClickHouseWarehouse", "MSSQLWarehouse", "PostgresWarehouse", "Warehouse"]
+__all__ = ["ClickHouseWarehouse", "FactSummary", "MSSQLWarehouse", "PostgresWarehouse",
+           "Warehouse"]

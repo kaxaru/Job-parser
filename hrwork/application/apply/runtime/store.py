@@ -13,7 +13,7 @@ applied_log / response_status / form_vacancies / apply_pending) и трём мо
 from typing import Any
 
 from hrwork.application.apply.outcome import ApplyChannel, VacancyMark
-from hrwork.application.apply.runtime import bump_state, quota
+from hrwork.application.apply.runtime import attempts, bump_state, quota
 from hrwork.infrastructure.storage import followup, load_marks, update_marks
 from hrwork.infrastructure.storage.followup import JournalRow
 
@@ -27,18 +27,28 @@ class ApplicationStore:
         return load_marks()
 
     @staticmethod
-    def set_marks(full: dict[str, Any]) -> None:
-        """Заменить карту отметок набором ленты, НЕ теряя «откликнулись» с диска (RFC-004).
+    def apply_marks(updates: dict[str, Any], removed: list[str]) -> None:
+        """Применить изменения отдельных меток с явным снятием (R2-P1.7).
 
-        Лента шлёт ВСЮ карту, загруженную когда-то раньше. Отметку «откликнулись», которую за это
-        время записал крон, синк или другой аккаунт, лента не знает, и полная замена её стирала —
-        а отбор снова видел вакансию свободной. Отклик необратим, поэтому такая отметка с диска
-        подмешивается, если ленты про вакансию нечего сказать; своё значение ленты побеждает.
-        Цена: снять «откликнулись» из ленты нельзя — ставила её либо автоматика по факту
-        отклика, либо человек, и в обоих случаях отклик уже был."""
+        Лента шлёт не всю карту, а только то, что изменилось у НЕЁ: `updates` — новые значения,
+        `removed` — id, у которых метку сняли. Две вкладки, отклонившие A и B, больше не
+        затирают правку друг друга старой копией карты; значения из `updates` побеждают
+        (это действие пользователя здесь и сейчас).
+
+        «Откликнулись» снять НЕЛЬЗЯ (RFC-004): отклик необратим, ставила его автоматика по
+        факту или человек, и потерянная метка обернулась бы повторным откликом. Снятие
+        `applied` молча игнорируется, а не падает: лента вправе попробовать."""
         applied = VacancyMark.APPLIED.code
-        update_marks(lambda current: {**{k: v for k, v in current.items() if v == applied},
-                                      **full})
+        merged_updates = {str(k): v for k, v in updates.items()}
+
+        def change(current: dict[str, str]) -> dict[str, Any]:
+            merged: dict[str, Any] = {**current, **merged_updates}
+            for vid in (str(v) for v in removed):
+                if merged.get(vid) != applied:
+                    merged.pop(vid, None)
+            return merged
+
+        update_marks(change)
 
     @staticmethod
     def merge_marks(updates: dict[str, Any]) -> None:
@@ -115,12 +125,14 @@ class ApplicationStore:
         параметров; сам журнал `None` не пишет (см. `followup.append_applied`).
 
         Возвращает `applied_today()` — значение счётчика ПОСЛЕ инкремента (как `bump_quota`)."""
+        row = JournalRow(vid=str(vid), name=name, url=url, via=via.code, employer=employer, ab=ab)
+        attempts.confirm(row, drop_form, self.applied_today() + 1)
         if drop_form:
             self.remove_form(str(vid))
         self.mark_applied(str(vid))
         total = self.bump_quota(1)
-        self.log_applied(JournalRow(vid=str(vid), name=name, url=url, via=via.code,
-                                    employer=employer, ab=ab))
+        self.log_applied(row)
+        attempts.release(str(vid))
         return total
 
     @staticmethod
@@ -184,12 +196,16 @@ class ApplicationStore:
         return followup.enqueue_pending(vid, url, name, cover, employer=employer)
 
     @staticmethod
-    def pop_pending() -> dict[str, Any] | None:
-        return followup.pop_pending_one()
+    def claim_pending() -> dict[str, Any] | None:
+        return followup.claim_pending_one()
+
+    @staticmethod
+    def finish_pending(vid: str) -> None:
+        followup.finish_pending(vid)
 
     @staticmethod
     def requeue_pending(rec: dict[str, Any]) -> int:
-        """Вернуть в очередь запись, снятую `pop_pending`, но не обработанную."""
+        """Перенести не обработанную запись в конец очереди."""
         return followup.requeue_pending(rec)
 
     @staticmethod

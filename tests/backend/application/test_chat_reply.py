@@ -303,6 +303,25 @@ def test_console_consent_yes_on_tty(monkeypatch):
 
 
 # ══════════════ --loop: диалог до конца (цикл раундов) ══════════════
+def test_send_is_blocked_when_session_has_no_user_cookie(monkeypatch):
+    """R2-P0.3: без `_hi` личность не подтверждена — в чат ничего не уходит."""
+    from hrwork.application.apply.chat import chat_reply
+    monkeypatch.setattr(chat_reply, "_plan",
+                        lambda only, limit, classify=None: ([_prop("10", False)], []))
+    monkeypatch.setattr(chat_reply.account_session, "identity_from_state", lambda: None)
+    sent = []
+    monkeypatch.setattr(chat_reply, "_send_batch",
+                        lambda req, x, targets: sent.append(targets) or [p.vid for p in targets])
+
+    class _Req:
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+    monkeypatch.setattr("hrwork.application.apply.session.open_client", lambda: (_Req(), "x"))
+
+    assert chat_reply.run(send=True) == {"sent": 0, "rounds": 0, "manual": 0}
+    assert sent == []
+
+
 def test_loop_continues_across_different_chats(monkeypatch):
     from hrwork.application.apply.chat import chat_reply
     # loop продолжается по РАЗНЫМ чатам: р1 отвечает чату 10, р2 — новому чату 20, р3 пусто.

@@ -51,6 +51,8 @@ class VacancyRecord:
     # payload портала. Хранить обязательно: из текста его не пересчитать, и без него
     # правка словаря форм молча теряла бы всё, что работодатель сказал галочкой, а не прозой.
     portal_employment: tuple[Employment, ...] = ()
+    # Снятые точным дедупом публикации для ленты. Не отдельные кандидаты на отклик.
+    copies: tuple["VacancyRecord", ...] = ()
 
     @property
     def id(self) -> str:
@@ -106,6 +108,7 @@ class JsonVacancyRepository:
             sig=d.get("_sig", "") or "",
             enriched=bool(d.get("_enriched")),
             enriched_at=d.get("_enriched_at"),
+            copies=tuple(JsonVacancyRepository._from_dict(c) for c in d["_copies"]) if d.get("_copies") else (),
             portal_employment=tuple(filter(None, (Employment.from_code(c)
                                                   for c in d.get("employment") or ()))),
         )
@@ -153,6 +156,8 @@ class JsonVacancyRepository:
         # legacy-запись с непустым responsibility сохранит свой текст через `_dt`.
         if r.detect_text and r.detect_text != detect_text_from_parts(v.name, r.requirement):
             raw["_dt"] = r.detect_text
+        if r.copies:
+            raw["_copies"] = [JsonVacancyRepository._to_dict(c) for c in r.copies]
         return raw
 
 

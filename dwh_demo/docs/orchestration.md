@@ -11,12 +11,12 @@
 ## Граф
 
 ```
-init_postgres   ──> load_postgres
-init_clickhouse ──> load_clickhouse
-init_mssql      ──> load_mssql
+init_postgres   ──> load_postgres   ─┐
+init_clickhouse ──> load_clickhouse ─┼──> verify_run
+init_mssql      ──> load_mssql      ─┘
 ```
 
-Три **независимые цепочки**, между собой не связанные. Раньше `init_schema` был одной
+Три **независимые цепочки** загрузки и одна сверочная таска после них. Раньше `init_schema` был одной
 таской на все три бэкенда, и это стоило прогонов: `Pipeline.init_schema` идёт по адаптерам
 без `try/except`, а `MSSQLWarehouse.init_schema` открывает настоящее соединение — не успевший
 подняться MS SQL ронял init целиком, и обе оставшиеся `load`-таски получали `upstream_failed`
@@ -30,12 +30,37 @@ for t in TARGETS:
     init = PythonOperator(task_id=f"init_{t}", python_callable=init_target,
                           op_kwargs={"target": t})
     load = PythonOperator(task_id=f"load_{t}", python_callable=load_target,
-                          op_kwargs={"target": t})
+                          op_kwargs={"target": t, "run_id": "{{ run_id }}"})
     init >> load
+# после цикла: loads >> verify_run с trigger_rule=ALL_DONE
 ```
 
 Новый бэкенд в `REGISTRY` появляется в графе сам — это то же свойство расширяемости,
 что и в CLI.
+
+## Один снимок на запуск
+
+`load_target` не читает `DATA_FILE`/`FX_FILE` напрямую. Первая `load_*`-таска вызывает
+`etl/snapshot.py::ensure_snapshot(run_id)`: копирует вход и курсы в
+`SNAPSHOT_DIR/<run_id>/` и пишет manifest с sha256. Остальные задачи читают этот же
+неизменяемый каталог. Повторный вызов для того же `run_id` возвращает ПЕРВЫЙ срез, даже
+если хост уже заменил `../data/export` — именно это не даёт трём БД разъехаться, когда
+задачи идут последовательно.
+При повторном открытии проверяется SHA-256 самих файлов, а не только размер:
+подмена равной длины останавливает загрузку до записи в БД.
+
+Каждая `load_*` после загрузки сравнивает сводку факта (`rows`, sha256 набора id,
+зарплатные суммы, remote) с подготовленным срезом и пишет `result-<target>.json` в каталог
+снимка. Финальный `verify_run` (запускается с `ALL_DONE`, чтобы назвать и отсутствующий
+результат) сверяет:
+- один ли снимок у всех трёх задач (sha256 данных и курсов);
+- совпадают ли ожидаемые срезы;
+- совпадают ли сводки, прочитанные заново из трёх живых БД.
+
+Успешная сверка удаляет каталог снимка и оставляет крошечный маркер `.verified-*`:
+ретрай `verify_run` не падает на удалённом снимке. Упавшая сверка снимок оставляет.
+Ретрай `load_*` снимает маркер и берёт тот же снимок (если он ещё есть), то есть это
+не новый срез; после успешной сверки повтор загрузки — это уже новый прогон целиком.
 
 ## Параметры
 
@@ -61,8 +86,8 @@ JSON на ~480 МБ; три параллельных разбора держал
 ## Важная деталь: transform выполняется в каждой таске
 
 ```python
-def load_target(target):
-    build_pipeline([target]).load()
+def load_target(target, run_id):
+    load_pinned_target(target, run_id)   # Pipeline([target]).load() на снимке run_id
 ```
 
 Каждая `load`-таска строит свой конвейер и делает extract + transform заново. Кэш
@@ -97,7 +122,15 @@ docker compose exec -T airflow-scheduler airflow dags list-runs -d hh_etl
 - **Деградированный вход** — санити-гейт `Pipeline._reject_degraded` роняет `load_*`, не
   тронув факт. Флага `--force` у DAG нет намеренно: решение затереть полный факт просевшим
   срезом принимают руками, `python -m etl load --force` с хоста
-- **Ретрай безопасен** — load идемпотентен, полный перезалив
+- **Ретрай безопасен** — load идемпотентен, полный перезалив; снимок `run_id` сохраняет
+  первый срез между попытками
+- **Экспорт заменили между задачами** — новые задачи читают уже материализованный снимок;
+  `verify_run` сверит sha256 данных и курсов и назовёт движок, если какая-то задача всё же
+  прочитала другой срез
+- **Упала одна загрузка** — её цепочка красная, остальные грузятся; `verify_run` с
+  `ALL_DONE` называет отсутствующий результат и оставляет снимок для разбора
+- **Нет `SNAPSHOT_DIR`** — контейнер задаёт `/opt/airflow/logs/snapshots` на томе `airflow-logs`;
+  без переменной дефолт указывает на `../data/snapshots` (`data/` в `.gitignore`)
 
 ## Метрики прогонов
 
@@ -113,9 +146,12 @@ docker compose exec -T airflow-scheduler airflow dags trigger hh_etl
 docker compose exec -T airflow-scheduler airflow dags list-runs -d hh_etl
 ```
 
-Ожидаемо: последний ран в состоянии `success`, **шесть тасок** (`init_<t>` и `load_<t>` на
-каждый из трёх бэкендов), в логе каждой `load_*` — строки вида
-`[etl] [postgres] loaded: 92730` и `[etl] verify: prepare=92730, в факте {'postgres': 92730}`.
-Строка `verify` — не украшение: `Pipeline._verify` сверяет факт с `prepare` и роняет таску,
-называя отставший движок. Аварийные строки помечены маркером `[etl] ERROR`, по нему же их
-ищут в эксплуатации — см. [`observability.md`](observability.md).
+Ожидаемо: последний ран в состоянии `success`, **семь тасок** (`init_<t>` и `load_<t>` на
+каждый из трёх бэкендов плюс `verify_run`), в логе каждой `load_*` — строки вида
+`[etl] [postgres] loaded: 92730`, `[etl] verify: prepare=92730, в факте {'postgres': 92730}`
+и `[etl] [postgres] snapshot run_id=…: data=… fx=… rows=92730`, в конце —
+`[etl] verify snapshot run_id=…: data=… fx=… rows=92730 ids=… targets=[…]`.
+Строка `verify` — не украшение: `Pipeline._verify` сверяет факт с `prepare`, а финальная
+таска — контрольные суммы снимка и сводки трёх БД, называя отставший движок. Аварийные
+строки помечены маркером `[etl] ERROR`, по нему же их ищут в эксплуатации — см.
+[`observability.md`](observability.md).

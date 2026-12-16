@@ -14,6 +14,7 @@ from hrwork.application.apply import account_session, autoclick, browser, sessio
 from hrwork.application.apply.runtime import lock, watchdog
 from hrwork.domain.account import HhAccount
 
+MAIN = HhAccount(code="main", label="A", data_dir=None)   # data_dir сверке не нужен
 ACC2 = HhAccount(code="acc2", label="B", data_dir=None)   # data_dir сверке не нужен
 PIN_12345678 = "ef797c8118f02dfb"     # sha256("12345678")[:16]
 PIN_87654321 = "e24df920078c3dd4"     # sha256("87654321")[:16]
@@ -97,10 +98,35 @@ def test_session_of_another_account_stops_before_pinning(files, monkeypatch):
     assert not (files / "state" / "account_identity.json").exists()
 
 
-def test_session_without_user_cookie_is_not_pinned(files):
+@pytest.mark.parametrize("account, pinned, expected", [
+    pytest.param(MAIN, False,
+                 "Аккаунт main: в состоянии сессии нет куки _hi — личность HH не подтверждена, "
+                 "прогон остановлен, войди заново: hh.py autoclick --login при HR_ACCOUNT=main",
+                 id="main-without-pin"),
+    pytest.param(MAIN, True,
+                 "Аккаунт main: в состоянии сессии нет куки _hi — личность HH не подтверждена, "
+                 "прогон остановлен, войди заново: hh.py autoclick --login при HR_ACCOUNT=main",
+                 id="main-pinned"),
+    pytest.param(ACC2, False,
+                 "Аккаунт acc2: в состоянии сессии нет куки _hi — личность HH не подтверждена, "
+                 "прогон остановлен, войди заново: hh.py autoclick --login при HR_ACCOUNT=acc2",
+                 id="acc2-without-pin"),
+    pytest.param(ACC2, True,
+                 "Аккаунт acc2: в состоянии сессии нет куки _hi — личность HH не подтверждена, "
+                 "прогон остановлен, войди заново: hh.py autoclick --login при HR_ACCOUNT=acc2",
+                 id="acc2-pinned"),
+])
+def test_session_without_user_cookie_is_never_confirmed(files, monkeypatch,
+                                                       account, pinned, expected):
+    """R2-P0.3: без `_hi` личность неизвестна — это не успешный вход ни с пином, ни без него."""
+    monkeypatch.setattr(account_session, "ACCOUNT", account)
     (files / "state" / "hh_state.json").write_text(json.dumps({"cookies": []}), encoding="utf-8")
-    assert account_session.identity_problem() is None
-    assert not (files / "state" / "account_identity.json").exists()
+    if pinned:
+        _pin(files / "state" / "account_identity.json", PIN_12345678)
+    assert account_session.identity_problem() == expected
+    assert account_session.verify_session() is False
+    assert json.loads((files / "state" / "session_status.json").read_text("utf-8"))["state"] == "unknown"
+    assert (files / "state" / "account_identity.json").exists() is pinned
 
 
 @pytest.mark.parametrize("user_id, expected_ok, expected_state", [

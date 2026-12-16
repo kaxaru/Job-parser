@@ -85,7 +85,7 @@ export class FakeEl {
     `restored` имитирует состояние формы, которое браузер восстанавливает после reload:
     `{ source, schedule, countries, city }` (значения селектов/чекбоксов/поля). */
 export function installFeedDom({
-  vacancies = [], salMax = 300000, restored = {}, savedMarks = {},
+  vacancies = [], salMax = 300000, restored = {}, savedMarks = {}, storage = {},
 } = {}) {
   const byId = new Map();
   const element = id => {
@@ -143,6 +143,23 @@ export function installFeedDom({
   cityInput.value = restored.city ?? '';
   const cityList = element('city-list');
 
+  /* Подборки фильтров (IDEA.1) и «новые с прошлого визита» (IDEA.2): разметка каркаса,
+     которую bootstrap находит при импорте. `new-group` в шаблоне hidden, пока новых нет. */
+  const presetSel = element('preset-sel');
+  presetSel.value = '';
+  const presetName = element('preset-name');
+  const presetSave = element('preset-save');
+  const presetDelete = element('preset-delete');
+  const presetStatus = element('preset-status');
+  const newGroup = element('new-group');
+  newGroup.hidden = true;
+  const newToggle = element('new-toggle');
+  element('new-count').textContent = '0';
+  element('offline-note').hidden = true;
+  element('search-input');       /* поле поиска живёт в разметке липкой полосы */
+  element('filters-toggle');
+  element('filter-bar');
+
   /* Значения ползунка зарплаты: из них считается «фильтр включён». */
   element('sal-min').value = '0';
   element('sal-max').value = String(salMax);
@@ -186,11 +203,11 @@ export function installFeedDom({
     activeElement: null,
   };
 
-  const storage = new Map();
+  const storageMap = new Map(Object.entries(storage));
   const localStorage = {
-    getItem: k => (storage.has(k) ? storage.get(k) : null),
-    setItem: (k, v) => storage.set(k, String(v)),
-    removeItem: k => storage.delete(k),
+    getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: k => storageMap.delete(k),
   };
 
   class IntersectionObserverStub {
@@ -222,6 +239,14 @@ export function installFeedDom({
     countrySummary,
     cityInput,
     cityList,
+    presetSel,
+    presetName,
+    presetSave,
+    presetDelete,
+    presetStatus,
+    newGroup,
+    newToggle,
+    storage: storageMap,
     get counterWrites() { return counterWrites; },
     get counterText() { return counterText; },
     fireWindow(type) {

@@ -32,6 +32,8 @@ rem     cron_collect.log: cmd открывает файл редиректа Д�
 rem     занятый собственным редиректом лог Windows не даст. Итог — в per-PID логе loguru.
 "%PY%" -m hrwork.infrastructure.storage.logfiles >nul 2>&1
 "%PY%" hh.py collect >> logs\cron_collect.log 2>&1
+set "COLLECT_RC=%ERRORLEVEL%"
+if not "%COLLECT_RC%"=="0" echo [cron_collect] collect failed with code %COLLECT_RC% - rebuilding reports from the PREVIOUS cache. >> logs\cron_collect.log
 
 rem ── Пересборка статистики ПОСЛЕ сбора (все шаги ниже — best-effort; читают уже записанный
 rem    выше vacancies_raw.json, т.е. работают «с учётом кеша» сбора, без повторного скрейпа) ──
@@ -105,3 +107,9 @@ rem    docker compose up -d --wait clickhouse mssql metabase
 cd /d "%REPO%\dwh_demo"
 docker compose stop -t 60 clickhouse mssql metabase >> ..\logs\cron_collect.log 2>&1
 cd /d "%REPO%"
+
+rem Код возврата — ОБЯЗАТЕЛЬНЫЙ шаг сбора, а не последняя успешная уборка/синк (P1.3).
+rem Иначе провал сбора маскировался `docker compose stop` с кодом 0, и планировщик видел
+rem зелёный прогон, хотя кеш не обновился. Уборка остаётся best-effort и на код не влияет.
+if not "%COLLECT_RC%"=="0" exit /b %COLLECT_RC%
+exit /b 0

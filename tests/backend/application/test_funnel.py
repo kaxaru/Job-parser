@@ -106,6 +106,18 @@ def test_unknown_employer_falls_back_to_journal_then_out_of_feed(monkeypatch):
     assert comps["(вне выдачи)"]["rejected"] == 1
 
 
+def test_five_digit_chat_timestamp_is_parsed_on_python_310(monkeypatch):
+    """Метки из чатов HH несут ПЯТЬ знаков доли секунды, а `fromisoformat` в 3.10 на них
+    падает. Через общий `quota.journal_ts` отказ остаётся измеримым, а не молчаливым."""
+    msg = {"text": "к сожалению, вынуждены отказать", "mine": False,
+           "ts": "2026-07-01T10:05:21.85756+03:00", "bot": False}   # 07:05Z
+    _wire(monkeypatch, {"v1": _APPLY}, {"v1": "DISCARD"},
+          {"v1": {"messages": [msg]}}, _repo({"v1": "ACME"}))
+    o = funnel.compute_funnel()["overall"]
+    assert (o["rejected"], o["measured"], o["le_1h"], o["le_1d"]) == (1, 1, 0, 1)
+    assert o["median_reject_min"] == 65
+
+
 def test_journal_duplicates_collapse_to_earliest_ts(monkeypatch):
     # дубль id в append-only журнале -> берём ранний ts (реальный момент отклика)
     late = "2026-07-02T10:00:00+04:00"

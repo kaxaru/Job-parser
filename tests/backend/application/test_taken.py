@@ -43,6 +43,12 @@ def test_main_sees_what_the_second_account_took(accounts):
     assert taken.taken_by_others() == {"3": "acc2", "4": "acc2"}
 
 
+def test_main_defers_to_unconfirmed_click_from_second_account(accounts):
+    (accounts / "accounts" / "acc2" / "apply_attempts.json").write_text(
+        '{"5":{"ts":"2026-12-16T00:00:00+04:00"}}', encoding="utf-8")
+    assert taken.taken_by_others() == {"3": "acc2", "4": "acc2", "5": "acc2"}
+
+
 def test_second_account_sees_what_main_took(accounts, monkeypatch):
     monkeypatch.setattr(taken, "ACCOUNT", ACC2)
     assert taken.taken_by_others() == {"1": "main", "2": "main"}

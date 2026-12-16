@@ -63,7 +63,8 @@ def bare_list(payload: Any) -> list[dict[str, Any]]:
 
 
 async def fetch_board(url: str, extract: Callable[[Any], list[dict[str, Any]]],
-                      *, source: str, board: str) -> list[dict[str, Any]] | None:
+                      *, source: str, board: str,
+                      max_time: int = ATS_MAX_TIME) -> list[dict[str, Any]] | None:
     """Один борд -> список карточек, либо None если борд не ответил.
 
     Разница между `[]` и `None` существенна и поэтому в типе: пустой список — борд живой,
@@ -81,7 +82,7 @@ async def fetch_board(url: str, extract: Callable[[Any], list[dict[str, Any]]],
     headers = {"User-Agent": BROWSER_UA, "Accept": "application/json"}
     try:
         return await fetch_json_retry(url, headers=headers, policy=RETRY, parse=extract,
-                                      max_time=ATS_MAX_TIME,
+                                      max_time=max_time,
                                       log_context=f"{source} board={board}")
     except (AttributeError, TypeError) as e:
         log.debug("{} board={}: {}", source, board, e)
@@ -141,10 +142,16 @@ async def collect_boards_fetch(boards: list[str], fetch: BoardFetcher, *,
 
 async def collect_boards(boards: list[str], url_for: Callable[[str], str],
                          extract: Callable[[Any], list[dict[str, Any]]],
-                         *, source: str) -> dict[str, list[dict[str, Any]]]:
-    """Однофазный ATS: обход реестра одним URL на борд."""
+                         *, source: str,
+                         max_time: int = ATS_MAX_TIME) -> dict[str, list[dict[str, Any]]]:
+    """Однофазный ATS: обход реестра одним URL на борд.
+
+    `max_time` — потолок одного борда; по умолчанию общий `ATS_MAX_TIME`, но у Lever
+    самый крупный борд (jobgether, ~47 МБ) не укладывается в него на пике сбора.
+    """
     async def _fetch(slug: str) -> list[dict[str, Any]] | None:
-        return await fetch_board(url_for(slug), extract, source=source, board=slug)
+        return await fetch_board(url_for(slug), extract, source=source, board=slug,
+                                 max_time=max_time)
 
     return await collect_boards_fetch(boards, _fetch, source=source)
 

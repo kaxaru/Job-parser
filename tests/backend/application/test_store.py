@@ -31,23 +31,35 @@ def tmp_state(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_marks_merge_and_set(tmp_state):
+def test_marks_patch_changes_only_the_named_marks(tmp_state):
     s = ApplicationStore()
-    s.mark_applied("1")
-    assert s.marks() == {"1": "applied"}
-    s.merge_marks({"2": "rejected"})                # домержили, не потеряв "1"
-    assert s.marks() == {"1": "applied", "2": "rejected"}
-    s.set_marks({"9": "applied"})                   # набор ленты заменяет карту…
-    assert s.marks() == {"1": "applied", "9": "applied"}   # …но «откликнулись» с диска не теряет (RFC-004)
+    s.merge_marks({"1": "applied", "2": "rejected"})
+    s.apply_marks({"3": "rejected"}, ["2"])
+    assert s.marks() == {"1": "applied", "3": "rejected"}
 
 
-# RFC-004: лента шлёт ВСЮ карту, загруженную раньше. «Откликнулись», записанное за это время
-# кроном, синком или другим аккаунтом, полная замена стирала — и отбор видел вакансию свободной.
-def test_feed_marks_keep_applied_written_by_other_processes(tmp_state):
+# R2-P1.7: две вкладки шлют карту, загруженную ДО правки соседа. Полная замена теряла отказ
+# из соседней вкладки, и после reload он исчезал (вакансия снова выглядела свободной).
+def test_two_tabs_rejecting_different_vacancies_keep_both_rejections(tmp_state):
     s = ApplicationStore()
-    s.merge_marks({"1": "applied", "2": "rejected", "3": "applied"})
-    s.set_marks({"3": "rejected", "4": "rejected"})     # лента не знает про "1", сняла "2", сменила "3"
-    assert s.marks() == {"1": "applied", "3": "rejected", "4": "rejected"}
+    s.merge_marks({"90": "applied"})           # метка крона/синка, о которой вкладки ещё не знают
+    s.apply_marks({"1": "rejected"}, [])       # вкладка A: только её изменение
+    s.apply_marks({"2": "rejected"}, [])       # вкладка B: своя карта не содержит "1"
+    assert s.marks() == {"90": "applied", "1": "rejected", "2": "rejected"}
+
+
+@pytest.mark.parametrize("initial, removed, expected", [
+    ({"1": "applied", "2": "rejected"}, ["1"], {"1": "applied", "2": "rejected"}),
+    ({"1": "applied", "2": "rejected"}, ["2"], {"1": "applied"}),
+    ({"1": "applied"}, ["404"], {"1": "applied"}),
+])
+def test_explicit_removal_cannot_erase_the_irreversible_applied(
+        tmp_state, initial, removed, expected):
+    # Отклик необратим: снятие applied — no-op, rejected и отсутствующие снимаются как просили.
+    s = ApplicationStore()
+    s.merge_marks(initial)
+    s.apply_marks({}, removed)
+    assert s.marks() == expected
 
 
 def test_mark_applied_writes_a_value_the_marks_filter_accepts(tmp_state):
@@ -122,19 +134,21 @@ def test_statuses_and_forms(tmp_state):
 
 def test_pending_queue_fifo(tmp_state):
     s = ApplicationStore()
-    assert s.pop_pending() is None                  # пусто
+    assert s.claim_pending() is None
     s.enqueue("1", "u1", "A", "cover A")
     s.enqueue("2", "u2", "B", "cover B")
     s.enqueue("1", "u1", "A", "cover A")            # дубль по id -> не добавляется
     assert len(s.pending()) == 2
-    assert s.pop_pending()["id"] == "1"             # FIFO
+    assert s.claim_pending()["id"] == "1"
+    assert ApplicationStore().claim_pending()["id"] == "1"  # рестарт до клика
+    s.finish_pending("1")
     assert [x["id"] for x in s.pending()] == ["2"]
 
 
 def test_requeue_pending_delegates(tmp_state):
     s = ApplicationStore()
     s.enqueue("1", "u1", "A", "cover A")
-    rec = s.pop_pending()
+    rec = s.claim_pending()
     assert s.requeue_pending(rec) == 1              # снятая, но не обработанная — вернулась
     assert [x["id"] for x in s.pending()] == ["1"]
 

@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from hrwork.application.apply import taken
+from hrwork.application.apply.runtime import attempts
 from hrwork.config import ACCOUNT, log
 from hrwork.domain.account import MAIN_CODE
 from hrwork.infrastructure.storage import atomic_write_json, collected_at, read_json_or
@@ -138,7 +139,11 @@ def pool_inputs(split: "AbSplit | None") -> PoolInputs:
       блокируется (`taken` пуст), A/B не режет — берёт весь свой пул, включая ground основного.
     """
     from hrwork.application.apply.runtime.store import store  # лениво: избегаем цикла импорта
+    marks = store.marks() if ACCOUNT.is_main else taken.own_handled_ids()
+    # До обрезки пула по лимиту: иначе спорные попытки вытеснят доступные карточки.
+    for vid in attempts.recoveries():
+        marks.setdefault(vid, "unconfirmed")
     if ACCOUNT.is_main:
-        return PoolInputs(marks=store.marks(), taken=taken.taken_by_others(),
+        return PoolInputs(marks=marks, taken=taken.taken_by_others(),
                           ab_reject=(split.reject if split is not None else None))
-    return PoolInputs(marks=taken.own_handled_ids())
+    return PoolInputs(marks=marks)

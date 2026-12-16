@@ -4,19 +4,25 @@
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 
-import { applyVacancy, loadDescriptions, pushServer } from '../../src/feed/marks.js';
+import {
+  applyMarksPatch, applyVacancy, isEmptyMarksPatch, loadDescriptions, marksDiff, pushServer,
+  rememberPendingMarks, restorePendingMarks,
+} from '../../src/feed/marks.js';
 
 const realFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = realFetch; });
 
-describe('pushServer — POST отметок на сервер', () => {
+describe('pushServer — POST изменений отметок на сервер', () => {
   /* Раньше тест был без единого утверждения — «не бросил» на 204. Про адрес, метод и тело
      не говорилось ничего, поэтому пустое тело, GET вместо POST или чужой путь оставляли
      его зелёным: отметки ✓/✕ молча не сохранялись бы, а индикатор показывал
      «синхронизировано» (аудит 09.08.2026). Путь ОТНОСИТЕЛЬНЫЙ ('api/marks', без ведущего
      слэша) — лента открывается и как file://, и с сервера, абсолютный путь сломал бы
-     первое. Договор ручки — docs/api.md: POST /api/marks, тело {id: status}, ответ 204. */
-  it('резолвится при 2xx и шлёт POST на api/marks с телом отметок', async () => {
+     первое. Договор ручки — docs/api.md: POST /api/marks, патч {set, remove}, ответ 204.
+
+     R2-P1.7: тело — только изменения этой вкладки. Полная карта стирала отказ, который в
+     это время поставила соседняя вкладка. */
+  it('резолвится при 2xx и шлёт POST на api/marks с патчем', async () => {
     const sent = {};
     globalThis.fetch = async (url, opts) => {
       sent.url = url;
@@ -24,20 +30,80 @@ describe('pushServer — POST отметок на сервер', () => {
       sent.body = JSON.parse(opts.body);
       return { ok: true, status: 204 };
     };
-    await pushServer({ 1: 'applied' });
+    await pushServer({ set: { 1: 'applied' }, remove: ['2'] });
     assert.equal(sent.url, 'api/marks');
     assert.equal(sent.method, 'POST');
-    assert.deepEqual(sent.body, { 1: 'applied' });
+    assert.deepEqual(sent.body, { set: { 1: 'applied' }, remove: ['2'] });
   });
 
   it('бросает при HTTP-ошибке', async () => {
     globalThis.fetch = async () => ({ ok: false, status: 500 });
-    await assert.rejects(() => pushServer({}), /HTTP 500/);
+    await assert.rejects(() => pushServer({ set: {}, remove: [] }), /HTTP 500/);
   });
 
   it('пробрасывает сетевой сбой', async () => {
     globalThis.fetch = async () => { throw new TypeError('network down'); };
-    await assert.rejects(() => pushServer({}), /network down/);
+    await assert.rejects(() => pushServer({ set: {}, remove: [] }), /network down/);
+  });
+});
+
+/* R2-P1.7: соседняя вкладка отклонила другую вакансию. На сервер нельзя слать всю карту:
+   её копия у нас старая, и отказ соседа исчез бы после reload. Считаем только отличие от
+   серверной базы, снятие — отдельным списком. */
+describe('marksDiff — только изменения этой вкладки', () => {
+  it('не включает чужие и неизменённые метки', () => {
+    assert.deepEqual(
+      marksDiff({ 90: 'applied', 1: 'rejected' }, { 90: 'applied', 2: 'rejected' }),
+      { set: { 1: 'rejected' }, remove: ['2'] },
+    );
+  });
+
+  it('снятие приходит явным списком, а не отсутствием ключа', () => {
+    assert.deepEqual(marksDiff({}, { 1: 'rejected' }), { set: {}, remove: ['1'] });
+  });
+
+  it('совпадающие карты дают пустой патч', () => {
+    const patch = marksDiff({ 1: 'rejected' }, { 1: 'rejected' });
+    assert.deepEqual(patch, { set: {}, remove: [] });
+    assert.equal(isEmptyMarksPatch(patch), true);
+  });
+
+  it('патчи двух вкладок накладываются, не стирая отказ соседа', () => {
+    /* R2-P1.7: обе вкладки загрузили карту с меткой крона 90 и не видят правку друг друга. */
+    const disk = { 90: 'applied' };
+    const tabA = { ...disk, 1: 'rejected' };
+    const tabB = { ...disk, 2: 'rejected' };
+    const afterA = applyMarksPatch(disk, marksDiff(tabA, disk));
+    const afterB = applyMarksPatch(afterA, marksDiff(tabB, disk));
+    assert.deepEqual(afterB, { 90: 'applied', 1: 'rejected', 2: 'rejected' });
+  });
+});
+
+it('после F5 досылается только непринятый патч, а не устаревший снимок', t => {
+  const original = globalThis.sessionStorage;
+  t.after(() => {
+    if (original === undefined) delete globalThis.sessionStorage;
+    else globalThis.sessionStorage = original;
+  });
+  const session = new Map();
+  globalThis.sessionStorage = {
+    getItem: key => session.get(key), setItem: (key, value) => session.set(key, value),
+    removeItem: key => session.delete(key),
+  };
+  rememberPendingMarks({ set: { 2: 'rejected' }, remove: ['3'] });
+  assert.deepEqual(restorePendingMarks({ 1: 'applied', 3: 'rejected' }),
+    { 1: 'applied', 2: 'rejected' });
+  rememberPendingMarks({ set: {}, remove: [] });
+  assert.deepEqual(restorePendingMarks({ 1: 'applied' }), { 1: 'applied' });
+});
+
+describe('applyMarksPatch — база после успешной отправки', () => {
+  it('накладывает отправленные изменения и снятия', () => {
+    assert.deepEqual(
+      applyMarksPatch({ 90: 'applied', 2: 'rejected' },
+                      { set: { 1: 'rejected' }, remove: ['2'] }),
+      { 90: 'applied', 1: 'rejected' },
+    );
   });
 });
 
@@ -68,6 +134,18 @@ describe('applyVacancy — POST отклика в фоне', () => {
     const sent = captureBody();
     await applyVacancy('77', 'u', '', 'n');
     assert.equal(sent.body.employer, '');
+  });
+
+  it('шлёт стабильный operation_id, чтобы повтор после таймаута не стал вторым откликом', async () => {
+    const sent = captureBody();
+    await applyVacancy('77', 'u', '', 'n', '', 'op-42');
+    assert.equal(sent.body.operation_id, 'op-42');
+  });
+
+  it('без operation_id не добавляет ключ: старый сервер работает как раньше', async () => {
+    const sent = captureBody();
+    await applyVacancy('77', 'u', '', 'n');
+    assert.equal(Object.hasOwn(sent.body, 'operation_id'), false);
   });
 });
 

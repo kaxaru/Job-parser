@@ -21,4 +21,9 @@ cd /d "%~dp0.."
 set "REPO=%CD%"
 set "PY=%REPO%\..\.venv3\Scripts\python.exe"
 "%PY%" hh.py autoclick --sync-status >> logs\cron_chat.log 2>&1
+set "SYNC_RC=%ERRORLEVEL%"
 "%PY%" hh.py chat --send --loop >> logs\cron_chat.log 2>&1
+set "CHAT_RC=%ERRORLEVEL%"
+rem Автоответы — цель задачи; но упавший синк не должен прятаться за успешными ответами (P1.3).
+if not "%CHAT_RC%"=="0" exit /b %CHAT_RC%
+exit /b %SYNC_RC%

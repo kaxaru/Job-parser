@@ -9,11 +9,13 @@ watchdog на этот путь не распространяется — Chromi
 подставляет на пустой ts текущее время. Старый ручной отклик журналировался сегодняшней
 датой НАВСЕГДА (журнал append-only), и воронка считала по ней латентность.
 """
+import datetime
 from typing import Any
 
 import pytest
 
 from hrwork.application.apply import hh_sync
+from hrwork.application.apply.runtime import quota
 
 REAL_RESPONSE_TS = "2026-08-01T10:00:00+03:00"
 
@@ -97,6 +99,85 @@ def test_kill_between_checkpoints_keeps_the_downloaded_chats(sync_env, monkeypat
         hh_sync.sync_statuses()
     assert len(sync_env["msgs"]) == 1
     assert len(sync_env["msgs"][0]) == 100
+
+
+def _checkpoint_env(monkeypatch, branch: str, count: int = 100) -> list[dict[str, Any]]:
+    """`count` чатов, где СОТЫЙ приходит из кеша или падает сетевой ошибкой.
+
+    Возвращает чаты; `chat_data` для кешевой ветки сотый чат вообще не запрашивает."""
+    chats = [_chat(i) for i in range(1, count + 1)]
+    if branch == "cache":
+        old = "2020-01-01T10:00:00+03:00"
+        chats[-1]["lastMessageTime"] = old
+        cached = {"100": {"messages": [{"text": "old", "mine": False, "ts": old, "bot": False}]}}
+        monkeypatch.setattr(hh_sync.store, "chat_messages", lambda: cached)
+        monkeypatch.setattr(hh_sync.store, "statuses", lambda: {"100": "DISCARD"})
+        monkeypatch.setattr(hh_sync.store, "applied_ids", lambda: {"100"})
+
+        def chat_data(*args: Any) -> dict[str, Any]:
+            assert args[2] != 100, "кешевый чат не должен запрашиваться"
+            return _chat_data()
+    else:
+        def chat_data(*args: Any) -> dict[str, Any]:
+            return {} if args[2] == 100 else _chat_data()
+    monkeypatch.setattr(hh_sync.chat, "list_chats", lambda *a, **k: chats)
+    monkeypatch.setattr(hh_sync.chat, "chat_data", chat_data)
+    return chats
+
+
+@pytest.mark.parametrize(
+    "branch, checkpointed",
+    [("cache", 100), ("failure", 99)],
+)
+def test_hundredth_chat_from_cache_or_failure_still_checkpoints(
+        sync_env, monkeypatch, branch, checkpointed):
+    """Сотый чат из кеша/с ошибкой не отменяет сброс накопленного.
+
+    До правки чекпойнт стоял после `continue` обеих веток: на сотом кешевом или упавшем
+    чате сохранения не было, и kill до конца прогона терял все изменения после 99-го."""
+    _checkpoint_env(monkeypatch, branch)
+    hh_sync.sync_statuses()
+    assert len(sync_env["msgs"]) == 2            # чекпойнт на 100-м + финальная запись
+    assert len(sync_env["msgs"][0]) == checkpointed
+
+
+@pytest.mark.parametrize("branch", ["cache", "failure"])
+def test_interruption_after_the_hundredth_keeps_its_checkpoint(sync_env, monkeypatch, branch):
+    """Kill после сотого кешевого/упавшего чата до финальной записи: на диске чекпойнт.
+
+    Это и есть единица восстановления: следующий прогон перекачает хвост, а уже
+    накопленное не придётся добывать заново."""
+    _checkpoint_env(monkeypatch, branch, count=150)
+    calls = {"n": 0}
+    normal = hh_sync.chat.chat_data
+
+    def dying(*args: Any) -> dict[str, Any]:
+        calls["n"] += 1
+        if calls["n"] > 110:
+            raise KeyboardInterrupt("watchdog/taskkill")
+        return normal(*args)
+
+    monkeypatch.setattr(hh_sync.chat, "chat_data", dying)
+    with pytest.raises(KeyboardInterrupt):
+        hh_sync.sync_statuses()
+    assert len(sync_env["msgs"]) == 1            # только чекпойнт на 100-м
+    assert len(sync_env["msgs"][0]) == (100 if branch == "cache" else 99)
+
+
+def test_today_uses_local_midnight_not_the_date_prefix_of_the_journal(sync_env, monkeypatch):
+    """23:30 +03:00 — это 00:30 +04:00, то есть СЛЕДУЮЩИЕ местные сутки.
+
+    До правки день брался срезом ISO-строки (`[:10]`), и отклик, дожурналенный синком
+    из HH с +03:00, выпадал из «сегодня» в первый час местных суток. Пять знаков доли
+    секунды тоже разбираются (Python 3.10)."""
+    local_tz = datetime.timezone(datetime.timedelta(hours=4))
+    monkeypatch.setattr(quota, "_LOCAL_TZ", local_tz)
+    monkeypatch.setattr(hh_sync.store, "applied_log", lambda: [
+        {"id": "1", "ts": "2026-09-15T23:30:21.85756+03:00"},   # 00:30 16-го местного
+        {"id": "2", "ts": "2026-09-16T00:30:00+04:00"},         # тот же местный день
+        {"id": "3", "ts": "2026-09-15T22:30:00+03:00"},         # 23:30 15-го местного
+    ])
+    assert hh_sync._journal_applied_today("2026-09-16") == 2
 
 
 def test_chat_without_messages_is_not_journalled_with_todays_date(sync_env, monkeypatch):

@@ -20,7 +20,7 @@ import asyncio
 from enum import Enum
 from typing import Any
 
-from hrwork.application.collect import run_collect
+from hrwork.application.collect import RUN_DEGRADED, RUN_FAILED, run_collect
 from hrwork.config import (
     ACCOUNT,
     HH_DAILY_APPLY_CAP,
@@ -56,7 +56,14 @@ async def enrich(only_empty: bool = False) -> None:
     if not records:
         log.warning('Кеш пуст — дозагружать нечего. Сначала: python hh.py collect --force')
         return
-    log.info('Дозагрузка карточек: {} вакансий в кеше', len(records))
+    # Клиент HH тянет карточки /vacancy/<id> и пересобирает по их тексту стек/роль.
+    # Чужим источникам это не принадлежит: getmatch/hirify уже посчитали свои поля по
+    # собственному сниппету, и карточка HH (или совпавший id) не вправе их менять (P1.4).
+    hh_records = [r for r in records if r.vacancy.source == 'hh']
+    if not hh_records:
+        log.info('В кеше нет записей hh — дозагружать нечего.')
+        return
+    log.info('Дозагрузка карточек HH: {} из {} вакансий кеша', len(hh_records), len(records))
 
     proxy_rotator = load_proxies()
     proxies = proxy_rotator.next_batch(proxy_rotator.size) if proxy_rotator.enabled else []
@@ -64,7 +71,7 @@ async def enrich(only_empty: bool = False) -> None:
         log.info('Прокси: {} (ротация)', proxy_rotator.size)
 
     client = HHHtmlClient(proxies=proxies)
-    await client.run_enrich(records, skip_filled=only_empty)
+    await client.run_enrich(hh_records, skip_filled=only_empty)
 
     repo.save(records)      # состав источников не менялся -> save_meta переносит базу гейта
     have = sum(1 for r in records if r.description_html)
@@ -111,6 +118,37 @@ class Mode(Enum):
         _HANDLERS[self](args)
 
 
+def incompatible_args_error(args: argparse.Namespace) -> str | None:
+    """Флаг чужого режима или неположительный лимит — отказ ДО запуска обработчика.
+
+    argparse принимает все флаги для всех режимов, а лишний флаг молча игнорируется: так
+    `autoclick --dry` запускал реальный отклик, `--limit`/`--only` (forms/chat) не
+    ограничивали ничего, а `--apply-limit 0` означал «лимит по умолчанию» — то есть
+    необратимые действия вместо превью/нуля. Проверка стоит в `main` до `Mode.run`:
+    браузер не стартует, сеть и профиль не трогаются."""
+    if args.mode is not Mode.AUTOCLICK:
+        if args.dry_pool or args.apply_limit is not None:
+            return "--dry-pool и --apply-limit допустимы только для autoclick"
+        if args.dry and args.mode is not Mode.FORMS:
+            return "--dry допустим только для forms"
+        return None
+    if args.write_eligible and not args.dry_pool:
+        return "--write-eligible требует --dry-pool"
+    if args.dry:
+        return ("autoclick: --dry относится к режиму forms; для просмотра пула без отправок "
+                "используйте --dry-pool")
+    if args.limit is not None:
+        return ("autoclick: --limit относится к режиму forms; лимит откликов задаётся "
+                "--apply-limit")
+    if args.only is not None:
+        return ("autoclick: --only относится к режимам chat/forms; отклики ограничиваются "
+                "пулом, а не id")
+    if args.apply_limit is not None and args.apply_limit <= 0:
+        return (f"autoclick: --apply-limit должен быть больше нуля (получено {args.apply_limit}); "
+                "отсутствие флага — лимит по умолчанию, явный 0 — ошибка")
+    return None
+
+
 def account_mode_error(mode: Mode, account: HhAccount) -> str | None:
     """Почему режим недоступен аккаунту, либо None (RFC-004).
 
@@ -126,7 +164,21 @@ def account_mode_error(mode: Mode, account: HhAccount) -> str | None:
 
 
 def _do_collect(args: argparse.Namespace) -> None:
-    asyncio.run(collect(force=args.force))
+    """Собрать срез и не выдать провал за успех.
+
+    `failed` (кеш не перезаписан) — это отказ прогона, а не «пустой, но сохранённый срез»:
+    CLI обязан вернуть ненулевой код, иначе `cron_collect.bat` продолжит пересборку ленты
+    и DWH из старого кеша и закончит день успешным кодом последнего шага (P1.3).
+    `degraded` — срез записан, но неполный; это наблюдаемое предупреждение, не отказ."""
+    report = asyncio.run(run_collect(args.force))
+    if report.status == RUN_FAILED:
+        log.error('Сбор не сохранён (status=failed, saved=False): кеш остался прошлым. '
+                  'Отчёты ниже будут построены из СТАРОГО среза.')
+        raise SystemExit(1)
+    if report.status == RUN_DEGRADED:
+        log.warning('Сбор сохранён неполным (status=degraded): источники {}. '
+                    'Отчёты будут построены из этого среза.',
+                    ', '.join(report.degraded) or 'см. лог')
 
 
 def _do_enrich(args: argparse.Namespace) -> None:
@@ -181,7 +233,7 @@ def _do_chat(args: argparse.Namespace) -> None:
     from hrwork.application.apply.chat import chat_reply
     # poll ответов бота идёт автоматически внутри run() после отправки (wait=True);
     # параметр wait оставлен для тестов и программного вызова, ручкой CLI не выведен
-    chat_reply.run(send=args.send, limit=args.reply_limit, only=args.only,
+    chat_reply.run(send=args.send, limit=args.reply_limit, only=args.only or '',
                    include_manual=args.include_manual,
                    max_rounds=args.loop_rounds if args.loop else 1,
                    use_intent=args.intent, use_rephrase=args.rephrase)
@@ -196,10 +248,10 @@ def _do_forms(args: argparse.Namespace) -> None:
         forms.clean_queue()
         return
     if args.sweep:
-        forms.sweep(only=args.only, headless=not args.headed, refresh=args.refresh)
+        forms.sweep(only=args.only or '', headless=not args.headed, refresh=args.refresh)
         return
-    forms.run(dry=args.dry, only=args.only, headless=not args.headed,
-              cover_mode=args.cover, limit=args.limit)
+    forms.run(dry=args.dry, only=args.only or '', headless=not args.headed,
+              cover_mode=args.cover, limit=args.limit or 0)
 
 
 def _do_hhapi(args: argparse.Namespace) -> None:
@@ -212,7 +264,9 @@ def _do_hhapi(args: argparse.Namespace) -> None:
 
 
 def _do_all(args: argparse.Namespace) -> None:
-    asyncio.run(collect(force=args.force))    # collect сохраняет файл
+    # Тот же контракт, что у `collect`: провал сбора не должен приводить к отчётам по
+    # прошлому кешу под видом свежих. `_do_collect` сохраняет файл и бросает SystemExit.
+    _do_collect(args)
     analyze()                                 # -> repo.load() читает свежесохранённое
 
 
@@ -231,7 +285,7 @@ _HANDLERS = {
 }
 
 
-def main() -> None:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('mode', nargs='?', default=Mode.ALL, type=Mode, choices=list(Mode),
@@ -244,7 +298,7 @@ def main() -> None:
                         help='autoclick: разовый вход с окном браузера (сессия сохраняется); '
                              'hhapi: разовая OAuth-авторизация своего приложения (dev.hh.ru)')
     parser.add_argument('--apply-limit', type=int, default=None,
-                        help='autoclick: максимум откликов за ЗАПУСК (по умолчанию 10)')
+                        help='autoclick: максимум попыток за запуск вместе с очередью (по умолчанию 10)')
     parser.add_argument('--daily-cap', type=int, default=HH_DAILY_APPLY_CAP,
                         help='autoclick: потолок откликов в СУТКИ (лимит HH ~200)')
     parser.add_argument('--cover', choices=['template', 'llm'], default='template',
@@ -267,7 +321,7 @@ def main() -> None:
                         help='chat: РЕАЛЬНО отправить ответы (без флага — только показать)')
     parser.add_argument('--reply-limit', type=int, default=10,
                         help='chat: максимум ответов за запуск (по умолчанию 10)')
-    parser.add_argument('--only', default='',
+    parser.add_argument('--only', default=None,
                         help='chat: ответить ТОЛЬКО по этой вакансии (id) — для точечной проверки')
     parser.add_argument('--include-manual', action='store_true',
                         help='chat: слать и ответы про деньги/место — КАЖДЫЙ с подтверждением '
@@ -296,15 +350,20 @@ def main() -> None:
     parser.add_argument('--clean', action='store_true',
                         help='forms: убрать из очереди мёртвые (истёкшие/без формы) и уже-откликнутые '
                              '(в архив — вакансии остаются в feed); без браузера')
-    parser.add_argument('--limit', type=int, default=0,
-                        help='forms: максимум ОТПРАВЛЕННЫХ откликов за запуск (дренаж бэклога батчами)')
+    parser.add_argument('--limit', type=int, default=None,
+                        help='forms: максимум попыток отправки за запуск, включая неподтверждённые')
     _mode_grp = parser.add_mutually_exclusive_group()
     _mode_grp.add_argument('--bump-only', action='store_true',
                            help='autoclick: только поднять резюме (задача раз в 4ч)')
     _mode_grp.add_argument('--apply-only', action='store_true',
                            help='autoclick: только отклики без поднятия (дневная задача)')
-    args = parser.parse_args()
+    return parser
 
+
+def main() -> None:
+    args = _build_parser().parse_args()
+    if (error := incompatible_args_error(args)) is not None:
+        raise SystemExit(error)
     args.mode.run(args)
 
 

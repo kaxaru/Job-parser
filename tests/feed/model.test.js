@@ -12,8 +12,10 @@ import {
   matchColor, matchInk,
   safeUrl,
   isDiscard, isInvited,
-  crmStats, effectiveApplied, effectiveChat, effectiveStatus, journalById, portalSite, resolveCur, statusInfo, syntheticCard, tagClr, tagInk,
+  crmStats, effectiveApplied, effectiveChat, effectiveHr, effectiveStatus, journalById, portalSite,
+  resolveCur, statusInfo, syntheticCard, tagClr, tagInk,
   abCompare, abText, pickSummary, pulseLine, waitingByAccount,
+  filtersFromSnapshot, snapshotFilters,
   comparableSalary,
   employmentLabel,
   hrReplyTime,
@@ -50,6 +52,44 @@ function flt(over = {}) {
 /* Нормализация пробелов: toLocaleString('ru') даёт NBSP/NNBSP в зависимости от
    версии ICU — сравниваем по обычным пробелам, чтобы тест не флапал между Node. */
 const ws = s => s.replace(/\s/g, ' ');
+
+describe('Межпортальные дубли в выдаче', () => {
+  const _duplicate = { ids: ['101', 'habr_9', 'getmatch_8'] };
+  const copies = [
+    vac({ id: 'habr_9', source: 'habr', name: 'Разработчик API', _duplicate }),
+    vac({ id: '101', source: 'hh', _duplicate }),
+    vac({ id: 'getmatch_8', source: 'getmatch', name: 'Python API', _duplicate }),
+  ];
+  const ids = (rows, options = {}) =>
+    filterVacancies(rows, flt({ groupDuplicates: true, ...options })).map(v => v.id);
+
+  it('приоритет источника важнее порядка записей', () => {
+    assert.deepEqual(ids(copies), ['101']);
+  });
+  it('выбор портала не теряет младшую копию', () => {
+    assert.deepEqual(ids(copies, { source: 'habr' }), ['habr_9']);
+  });
+  it('на одном портале видны все его переиздания с одинаковым названием', () => {
+    const rows = [copies[0], copies[1], { ...copies[2], source: 'habr', id: 'habr_10' }];
+    const same = { ids: ['101', 'habr_9', 'habr_10'] };
+    assert.deepEqual(ids(rows.map(v => ({ ...v, _duplicate: same })), { source: 'habr' }),
+      ['habr_9', 'habr_10']);
+  });
+  it('при поиске по другому названию остаётся первый из совпавших', () => {
+    assert.deepEqual(ids(copies, { search: ['api'] }), ['habr_9']);
+  });
+  it('можно временно развернуть все оригиналы', () => {
+    assert.deepEqual(ids(copies, { groupDuplicates: false }), ['habr_9', '101', 'getmatch_8']);
+  });
+  it('отклик и ручная отметка на разных публикациях не теряются', () => {
+    assert.deepEqual(ids([{ ...copies[0], status: 'INVITATION' }, ...copies.slice(1)],
+      { marks: { getmatch_8: 'applied' } }), ['habr_9', 'getmatch_8']);
+  });
+  it('не склеивает два реальных отклика в журнале', () => {
+    const rows = copies.slice(0, 2).map(v => ({ ...v, applied: { ts: '2026-12-16T08:00:00Z' } }));
+    assert.deepEqual(ids(rows, { status: 'mine' }), ['habr_9', '101']);
+  });
+});
 
 describe('esc — экранирование HTML', () => {
   it('экранирует спецсимволы', () => {
@@ -479,6 +519,57 @@ describe('tagInk — цвет технологии, читаемый как те
   });
 });
 
+describe('snapshotFilters / filtersFromSnapshot — сохранённые подборки (IDEA.1)', () => {
+  it('Set-поля переживают JSON round-trip, остальные значения сохраняются', () => {
+    const state = { ...flt(), langs: new Set(['Python', 'Go']), country: undefined,
+      countries: new Set(['Германия']), displayCurs: ['USD', 'EUR'],
+      minSal: 100_000, maxSal: 900_000, salMax: 1_000_000, city: 'Берлин',
+      cityExact: true, schedule: 'remote', status: 'mine', source: 'hirify',
+      dateFrom: '2026-01-01', dateTo: '2026-02-01', sort: 'date_new',
+      matchSort: true, resumeOnly: true, showNonIt: true, hideApplied: true,
+      chatFilter: 'wait', accountFilter: new Set(['acc2']), search: ['python'],
+      newOnly: true };
+    const parsed = filtersFromSnapshot(JSON.parse(JSON.stringify(snapshotFilters(state))));
+    assert.deepEqual(parsed.langs, new Set(['Python', 'Go']));
+    assert.deepEqual(parsed.countries, new Set(['Германия']));
+    assert.deepEqual(parsed.accountFilter, new Set(['acc2']));
+    assert.deepEqual(parsed.displayCurs, ['USD', 'EUR']);
+    assert.deepEqual(parsed.search, ['python']);
+    assert.equal(parsed.minSal, 100_000);
+    assert.equal(parsed.maxSal, 900_000);
+    assert.equal(parsed.salMax, 1_000_000);
+    assert.equal(parsed.city, 'Берлин');
+    assert.equal(parsed.cityExact, true);
+    assert.equal(parsed.schedule, 'remote');
+    assert.equal(parsed.status, 'mine');
+    assert.equal(parsed.source, 'hirify');
+    assert.equal(parsed.dateFrom, '2026-01-01');
+    assert.equal(parsed.dateTo, '2026-02-01');
+    assert.equal(parsed.sort, 'date_new');
+    assert.equal(parsed.matchSort, true);
+    assert.equal(parsed.resumeOnly, true);
+    assert.equal(parsed.showNonIt, true);
+    assert.equal(parsed.hideApplied, true);
+    assert.equal(parsed.chatFilter, 'wait');
+    assert.equal(parsed.newOnly, true);
+  });
+  it('битый/чужой снимок -> null, а не «примерно восстановленный» набор', () => {
+    assert.equal(filtersFromSnapshot(null), null);
+    assert.equal(filtersFromSnapshot({ v: 2 }), null);
+    assert.equal(filtersFromSnapshot({ v: 1, langs: 'Python' }), null);
+    assert.equal(filtersFromSnapshot({ v: 1, minSal: '10' }), null);
+    assert.equal(filtersFromSnapshot({ v: 1, hideApplied: 'yes' }), null);
+  });
+  it('старый снимок без новых полей получает дефолты, а не падает', () => {
+    assert.deepEqual(filtersFromSnapshot({ v: 1, langs: ['Python'] }),
+      { langs: new Set(['Python']), roles: new Set(), exps: new Set(), emps: new Set(),
+        countries: new Set(), accountFilter: new Set(), displayCurs: [], search: [],
+        showNonIt: false, hideApplied: false, cityExact: false, matchSort: false,
+        resumeOnly: false, newOnly: false, city: '', schedule: '', status: '', source: '',
+        dateFrom: '', dateTo: '', sort: '', chatFilter: '' });
+  });
+});
+
 describe('countActiveFilters — счётчик на свёрнутой панели', () => {
   const flt2 = over => flt({ ...over });
   it('состояние по умолчанию → 0', () => {
@@ -837,6 +928,21 @@ describe('filterVacancies — совпадение отсеивает гост-�
   });
   it('без совпадения — гост остаётся', () => {
     assert.deepEqual(filterVacancies(data, flt({})).map(v => v.id).sort(), ['fresh', 'ghost']);
+  });
+});
+
+describe('filterVacancies — IDEA.2 «Новые с прошлого визита»', () => {
+  const old = vac({ id: 'old', _new: false });
+  const fresh = vac({ id: 'new', _new: true });
+  it('без флага показывает обе', () => {
+    assert.deepEqual(filterVacancies([old, fresh], flt()).map(v => v.id), ['old', 'new']);
+  });
+  it('newOnly оставляет только помеченные как впервые замеченные', () => {
+    assert.deepEqual(filterVacancies([old, fresh], flt({ newOnly: true })).map(v => v.id),
+      ['new']);
+  });
+  it('newOnly учитывается счётчиком активных фильтров', () => {
+    assert.equal(countActiveFilters(flt({ newOnly: true })), 1);
   });
 });
 
@@ -1416,6 +1522,23 @@ describe('effectiveChat — переписка и её дата под филь�
   });
 });
 
+describe('effectiveHr — время ответа HR под фильтром профиля (RFC-004)', () => {
+  const byAcct = { main: '2026-07-01T10:00:00+03:00', acc2: '2026-07-05T12:00:00+03:00' };
+  it('фильтр acc2 -> его дата, а не более ранняя основного', () => {
+    assert.equal(effectiveHr(byAcct, new Set(['acc2'])), '2026-07-05T12:00:00+03:00');
+  });
+  it('фильтр основного -> его дата', () => {
+    assert.equal(effectiveHr(byAcct, new Set(['main'])), '2026-07-01T10:00:00+03:00');
+  });
+  it('без фильтра -> основной (носитель ленты)', () => {
+    assert.equal(effectiveHr(byAcct, new Set()), '2026-07-01T10:00:00+03:00');
+  });
+  it('у выбранного профиля ответа нет -> пустая строка, не чужая дата', () => {
+    assert.equal(effectiveHr({ main: byAcct.main }, new Set(['acc2'])), '');
+    assert.equal(effectiveHr(null, new Set()), '');
+  });
+});
+
 describe('journalById — набор аккаунтов на вакансию (RFC-004)', () => {
   it('легаси-строка без account относится к основному', () => {
     const j = journalById([{ id: '1', ts: '2026-09-15T10:00:00+04:00' }]);
@@ -1670,6 +1793,9 @@ describe('APPLY_LABELS — подписи исхода отклика (офла�
     ['no-session', '⚠ нет сессии — hh.py autoclick --login'],
     ['taken', '🚫 вакансию уже взял другой аккаунт'],
     ['error', '⚠ ошибка'],
+    ['pending', '⏳ в очереди воркера — отклик ещё не отправлен'],
+    ['running', '⏳ отклик выполняется — результат ещё неизвестен'],
+    ['unknown', '⚠ исход неизвестен — повтор не отправит второй отклик'],
   ];
   for (const [code, label] of cases) {
     it(`${code} -> «${label}»`, () => {
@@ -1677,7 +1803,7 @@ describe('APPLY_LABELS — подписи исхода отклика (офла�
     });
   }
 
-  it('словарь полон: ровно одиннадцать кодов и ни одного лишнего', () => {
+  it('словарь полон: ровно четырнадцать кодов и ни одного лишнего', () => {
     assert.deepEqual(Object.keys(APPLY_LABELS), cases.map(([code]) => code));
   });
 });

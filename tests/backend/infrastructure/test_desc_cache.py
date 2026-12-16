@@ -47,6 +47,13 @@ def _write(tmp_path, monkeypatch, items):
 
 # ── схема записи кеша ──────────────────────────────────────────────────────────
 
+def test_secondary_publication_reuses_its_own_description(tmp_path, monkeypatch):
+    _write(tmp_path, monkeypatch, [_raw(id="123", _source="hh", _enriched=False, _copies=[_raw()])])
+    cache = load_desc_cache()
+    assert list(cache) == ["getmatch_1911"]
+    assert cache["getmatch_1911"]["description_html"] == "<p>Полное описание</p>"
+
+
 def test_desc_cache_record_carries_grade_from_the_card(tmp_path, monkeypatch):
     # Схема записи зафиксирована контрактом РОВНО этими ключами: sig, description_html,
     # requirement, at, experience_id

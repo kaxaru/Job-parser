@@ -10,11 +10,24 @@ from pathlib import Path
 from typing import Any, cast
 
 from ..domain import Vacancy
+from .base import FactSummary, ids_digest
 
 # pymssql импортируется ЛЕНИВО (в _conn): драйвер опционален, его отсутствие
 # не должно ломать импорт всего пакета (напр. в Airflow без mssql-таргета).
 
 BATCH_SIZE = 1000
+# Та же сводка, что у Postgres, на T-SQL: SUM(CASE ...) вместо FILTER. Суммы — по
+# множеству строк с обеими рублёвыми границами (знаменатель `with_salary_rub` витрин).
+SUMMARY_SQL = """
+SELECT COUNT(*),
+       SUM(CASE WHEN salary_min_rub IS NOT NULL AND salary_max_rub IS NOT NULL THEN 1 ELSE 0 END),
+       SUM(CASE WHEN salary_min_rub IS NOT NULL AND salary_max_rub IS NOT NULL
+                THEN salary_min_rub ELSE 0 END),
+       SUM(CASE WHEN salary_min_rub IS NOT NULL AND salary_max_rub IS NOT NULL
+                THEN salary_max_rub ELSE 0 END),
+       SUM(CASE WHEN is_remote = 1 THEN 1 ELSE 0 END)
+FROM core.vacancies
+"""
 _GO = re.compile(r"(?im)^\s*GO\s*$")   # разделитель батчей T-SQL
 
 STG_COLUMNS = ["id", "source", "name", "city_name", "employer_name", "salary_min", "salary_max",
@@ -153,3 +166,19 @@ class MSSQLWarehouse:
         with self._conn() as conn, conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) FROM core.vacancies")
             return int(cur.fetchone()[0])
+
+    def summary(self) -> FactSummary:
+        """Сводка факта из БД: COUNT + агрегаты + sha256 набора id."""
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(SUMMARY_SQL)
+            row = cur.fetchone()
+            cur.execute("SELECT id FROM core.vacancies")
+            ids = [str(r[0]) for r in cur.fetchall()]
+        return FactSummary(
+            rows=int(row[0]),
+            ids_sha256=ids_digest(ids),
+            with_salary_rub=int(row[1]),
+            salary_min_rub_sum=int(row[2]),
+            salary_max_rub_sum=int(row[3]),
+            remote_count=int(row[4]),
+        )

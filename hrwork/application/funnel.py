@@ -23,24 +23,20 @@ from typing import Any
 
 from hrwork.application.apply.chat.chat import DISCARD_STATES, INVITED_STATES
 from hrwork.application.apply.chat.chat_class import ChatKind, classify
+from hrwork.application.apply.runtime import quota
 from hrwork.application.apply.runtime.store import store
 from hrwork.infrastructure.storage import vacancy_repository
 
-# Наивные легаси-метки журнала писались локальным now() ЭТОЙ машины — берём её зону
-# (самарская UTC+4), а не хардкод МСК: иначе латентность съезжает на час (fix.md №1).
-_LOCAL_TZ = dt.datetime.now().astimezone().tzinfo
 _RATE_MIN_N = 3     # автобан-доля ранжирует только компании с >=N измеренных отказов
 
 
 def _parse_ts(s: str) -> dt.datetime | None:
-    """ISO -> aware datetime (наивную метку трактуем как локальную зону машины)."""
-    if not s:
-        return None
-    try:
-        d = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return d.replace(tzinfo=_LOCAL_TZ) if d.tzinfo is None else d
+    """ISO журнала/переписки -> aware datetime; разбор общий с квотой (`quota.journal_ts`).
+
+    Общий разбор нужен из-за двух форм `ts`: наши записи и сообщения чата несут шесть знаков
+    доли секунды, дожурналенные синком из чатов — ПЯТЬ (`...21.85756+03:00`), на которых
+    `datetime.fromisoformat` в Python 3.10 падает. Наивную метку трактуем как локальную."""
+    return quota.journal_ts(s)
 
 
 def _reject_event(messages: list[dict[str, Any]]) -> dt.datetime | None:

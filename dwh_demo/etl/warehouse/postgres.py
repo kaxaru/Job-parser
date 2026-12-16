@@ -11,8 +11,21 @@ import psycopg2
 from psycopg2.extras import execute_values
 
 from ..domain import Vacancy
+from .base import FactSummary, ids_digest
 
 BATCH_SIZE = 1000   # строк в одном многострочном INSERT (баланс round-trip / память)
+# Сводка факта для сверки одного снимка: число строк, агрегаты и контрольная сумма id.
+# Суммы — по тому же множеству, что `with_salary_rub` в витринах (обе рублёвые границы).
+SUMMARY_SQL = """
+SELECT count(*),
+       count(*) FILTER (WHERE salary_min_rub IS NOT NULL AND salary_max_rub IS NOT NULL),
+       coalesce(sum(salary_min_rub) FILTER
+                (WHERE salary_min_rub IS NOT NULL AND salary_max_rub IS NOT NULL), 0),
+       coalesce(sum(salary_max_rub) FILTER
+                (WHERE salary_min_rub IS NOT NULL AND salary_max_rub IS NOT NULL), 0),
+       count(*) FILTER (WHERE is_remote)
+FROM core.vacancies
+"""
 
 STG_COLUMNS = ["id", "source", "name", "city_name", "employer_name", "salary_min", "salary_max",
                "salary_min_rub", "salary_max_rub",
@@ -110,3 +123,19 @@ class PostgresWarehouse:
         with self._session() as cur:
             cur.execute("SELECT count(*) FROM core.vacancies")
             return int(cur.fetchone()[0])
+
+    def summary(self) -> FactSummary:
+        """Сводка факта из БД: count + агрегаты + sha256 набора id."""
+        with self._session() as cur:
+            cur.execute(SUMMARY_SQL)
+            row = cur.fetchone()
+            cur.execute("SELECT id FROM core.vacancies")
+            ids = [str(r[0]) for r in cur.fetchall()]
+        return FactSummary(
+            rows=int(row[0]),
+            ids_sha256=ids_digest(ids),
+            with_salary_rub=int(row[1]),
+            salary_min_rub_sum=int(row[2]),
+            salary_max_rub_sum=int(row[3]),
+            remote_count=int(row[4]),
+        )

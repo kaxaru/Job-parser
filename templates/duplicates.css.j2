@@ -1,0 +1,250 @@
+{# Смысловые дубли (IDEA.9). Подключается в общий CSS ленты; токены темы —
+   из theme.css.j2 и feed.css.j2. Модуль рисует только содержимое `.insight-body`
+   (заголовок, поиск, группы, страницы); шапка и навигация обзора — в feed.html.j2.
+
+   Карточки одной группы стоят сеткой: так зарплату, стек и источник видно рядом,
+   а не в длинном списке. Первая (предпочтительная) карточка обведена акцентом. #}
+
+.dup-search { margin: 4px 0 14px; }
+.dup-search-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 540px;
+  color: var(--muted-strong);
+  font-size: var(--fs-sm);
+}
+.dup-input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--grid);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+.dup-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.dup-message { margin: 10px 0; }
+.dup-storage-warning { margin: 10px 0; }
+
+.dup-undo {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 10px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--grid);
+  border-radius: 8px;
+  background: var(--bg);
+  font-size: var(--fs-sm);
+}
+.dup-undo-text { color: var(--text); overflow-wrap: anywhere; }
+
+.dup-group {
+  margin: 0 0 14px;
+  padding: 12px;
+  border: 1px solid var(--grid);
+  border-radius: 10px;
+  background: var(--bg);
+}
+/* Группа, открытая по клику на бейдж в ленте: подсветка, чтобы её было видно
+   среди соседних после автоматического перелистывания. */
+.dup-group-focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.dup-group-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.dup-group-head h4 {
+  margin: 0;
+  color: var(--title);
+  font-size: var(--fs-md);
+}
+.dup-count {
+  padding: 1px 8px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--paper);
+  color: var(--muted-strong);
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.dup-reasons {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 8px 0 0;
+  font-size: var(--fs-xs);
+}
+.dup-reasons-label { color: var(--muted-strong); }
+.dup-reason {
+  padding: 2px 8px;
+  border: 1px solid var(--grid);
+  border-radius: var(--radius-pill, 999px);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.dup-no-reason {
+  margin: 8px 0 0;
+  color: var(--muted-strong);
+  font-size: var(--fs-xs);
+}
+
+.dup-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+.dup-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--grid);
+  border-radius: 8px;
+  background: var(--paper);
+  box-shadow: var(--card-shadow, none);
+}
+.dup-card[data-preferred="1"] {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--grid));
+}
+.dup-card-head {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.dup-title {
+  color: var(--title);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+a.dup-title { text-decoration: none; }
+a.dup-title:hover { color: var(--accent); }
+.dup-preferred {
+  padding: 1px 7px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--accent);
+  color: #fff;
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.dup-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 6px 10px;
+  flex-wrap: wrap;
+  margin-top: 7px;
+  font-size: var(--fs-xs);
+}
+.dup-employer { color: var(--muted-strong); overflow-wrap: anywhere; }
+.dup-source { color: var(--accent); white-space: nowrap; }
+.dup-salary { color: var(--text); overflow-wrap: anywhere; }
+.dup-empty { color: var(--muted); }
+
+.dup-techs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.dup-tech {
+  padding: 1px 7px;
+  border: 1px solid var(--grid);
+  border-radius: var(--radius-pill, 999px);
+  color: var(--text);
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
+}
+.dup-more { color: var(--muted-strong); }
+.dup-missing-tech {
+  margin: 8px 0 0;
+  color: var(--muted-strong);
+  font-size: var(--fs-xs);
+}
+.dup-missing {
+  margin: 8px 0 0;
+  color: #f1b868;
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+}
+:root[data-theme="light"] .dup-missing { color: #924900; }
+
+.dup-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 10px;
+}
+
+.dup-detached {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--grid);
+}
+.dup-detached h5 {
+  margin: 0 0 6px;
+  color: var(--muted-strong);
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+.dup-detached-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.dup-detached-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--fs-sm);
+}
+.dup-detached-title { color: var(--text); overflow-wrap: anywhere; }
+
+.dup-split-note { margin: 10px 0 0; }
+
+.dup-pager {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 12px 0 4px;
+}
+.dup-page, .dup-total {
+  color: var(--muted-strong);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+.dup-total { margin-left: auto; }
+
+@media (max-width: 700px) {
+  .dup-cards { grid-template-columns: 1fr; }
+  .dup-total { margin-left: 0; }
+}

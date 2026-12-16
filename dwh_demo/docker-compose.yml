@@ -27,6 +27,12 @@ x-airflow-common: &airflow-common
     # Дефолт `etl/config.py::FX_DEFAULT` считается от каталога пакета и в контейнере
     # указал бы не туда, поэтому путь задаётся явно.
     FX_FILE: /opt/airflow/data/fx_rates.json
+    # Каталог неизменяемых снимков входа на run_id (`etl/snapshot.py`). `../data/export`
+    # смонтирован read-only, поэтому снимок лежит в записываемом томе airflow-logs
+    # (он уже принадлежит airflow и переживает рестарт). Один снимок на запуск —
+    # единственный способ не дать трём load-таскам разъехаться, если хост заменит
+    # экспорт между ними.
+    SNAPSHOT_DIR: /opt/airflow/logs/snapshots
     _PIP_ADDITIONAL_REQUIREMENTS: pymssql>=2.3   # драйвер MS SQL для load_mssql
   volumes:
     - ./dags:/opt/airflow/dags

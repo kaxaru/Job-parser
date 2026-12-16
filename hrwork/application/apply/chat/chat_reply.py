@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from random import uniform
 from typing import Any
 
+from hrwork.application.apply import account_session
 from hrwork.application.apply.chat import chat, chat_answer, chat_class
 from hrwork.application.apply.chat.chat_answer import VacancyContext
 from hrwork.application.apply.runtime.store import store
@@ -353,6 +354,13 @@ def run(send: bool = False, limit: int = 10, only: str = "", wait: bool = True,
     if req is None:
         log.error("Нет сессии (hh_state.json) — сначала браузерный прогон/--login")
         return {"proposed": len(sendable), "manual": len(manual), "sent": 0}
+
+    # Отправка от имени аккаунта без подтверждённой личности запрещена (R2-P0.3): без `_hi`
+    # нельзя ни доказать, чей это профиль, ни отправить сообщение. Dry-run не трогаем —
+    # он ничего не шлёт и остаётся способом посмотреть предложения.
+    if send and not account_session.verify_session():
+        log.error("Личность сессии HH не подтверждена — автоответы в чат не отправлены")
+        return {"sent": 0, "rounds": 0, "manual": len(manual)}
 
     all_sent: list[str] = []
     answered_vids: set[str] = set()      # чат, отвеченный в ЭТОМ прогоне — второй раз не трогаем

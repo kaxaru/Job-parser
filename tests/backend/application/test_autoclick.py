@@ -13,6 +13,8 @@ import json
 import os
 import subprocess
 import sys
+import time
+import types
 
 import pytest
 
@@ -34,7 +36,7 @@ from hrwork.application.apply.runtime.quota import applied_today
 from hrwork.config import log
 from hrwork.infrastructure.storage import JsonVacancyRepository
 
-pytestmark = pytest.mark.usefixtures("apply_defaults")
+pytestmark = pytest.mark.usefixtures("apply_defaults", "isolated_attempts")
 
 
 @pytest.fixture
@@ -814,10 +816,16 @@ def test_lock_holder_none_when_stale(tmp_lock, monkeypatch):
     assert lock._lock_holder() is None
 
 
+def _patch_lock_sleep(monkeypatch, sleep):
+    """Подменить `time` ТОЛЬКО у lock: глобальный `time.sleep` ловит и фоновый поток loguru."""
+    monkeypatch.setattr(lock, "time",
+                        types.SimpleNamespace(time=time.time, sleep=sleep))
+
+
 def test_lock_retry_waits_then_raises(tmp_lock, monkeypatch):
     monkeypatch.setattr(lock, "_pid_alive", lambda pid: True)
     sleeps = []
-    monkeypatch.setattr(lock.time, "sleep", lambda s: sleeps.append(s))
+    _patch_lock_sleep(monkeypatch, sleeps.append)
     tmp_lock.write_text(json.dumps({"pid": 42, "ts": lock.time.time()}), encoding="utf-8")
     with pytest.raises(SystemExit), lock._single_instance(wait_retries=2, wait_s=1):
         pass
@@ -827,7 +835,7 @@ def test_lock_retry_waits_then_raises(tmp_lock, monkeypatch):
 def test_lock_retry_acquires_when_freed(tmp_lock, monkeypatch):
     monkeypatch.setattr(lock, "_pid_alive", lambda pid: True)
     tmp_lock.write_text(json.dumps({"pid": 42, "ts": lock.time.time()}), encoding="utf-8")
-    monkeypatch.setattr(lock.time, "sleep", lambda s: tmp_lock.unlink())  # освободился «во сне»
+    _patch_lock_sleep(monkeypatch, lambda s: tmp_lock.unlink())  # освободился «во сне»
     with lock._single_instance(wait_retries=3, wait_s=1):
         assert json.loads(tmp_lock.read_text())["pid"] == os.getpid()          # взяли СВОЙ lock
 
@@ -1187,6 +1195,50 @@ def test_unconfirmed_streak_stops_the_run_instead_of_grinding_the_pool(batch_env
     assert len(tried) == 5                # ровно порог (пул 200) — не весь пул
 
 
+# 03.12.2026: при лимите 1 четыре UNCONFIRMED, HH позже показал три отклика.
+@pytest.mark.parametrize("outcome", [ApplyOutcome.APPLIED, ApplyOutcome.UNCONFIRMED, ApplyOutcome.CAPTCHA])
+def test_single_attempt_stops_batch_and_preserves_pending(batch_env, monkeypatch, outcome):
+    tried = []
+    autoclick.store.enqueue("777", "https://hh.ru/vacancy/777", "N", "letter")
+    monkeypatch.setattr(autoclick, "apply_one", lambda page, c, **kw: tried.append(c.id) or outcome)
+    autoclick._run_applications(None, autoclick.RunOptions(apply_limit=1))
+    assert tried == ["0"]
+    assert [r["id"] for r in autoclick.store.pending()] == ["777"]
+
+
+def test_redirect_to_captcha_stops_before_second_navigation_and_drain(batch_env):
+    class Redirect:
+        url = "https://hh.ru/account/captcha?backurl=/vacancy/0"
+
+        def goto(self, url, **kw):
+            visited.append(url)
+
+        def wait_for_selector(self, *args, **kwargs):
+            return True
+
+    visited = []
+    autoclick.store.enqueue("777", "https://hh.ru/vacancy/777", "N", "letter")
+    autoclick._run_applications(Redirect(), autoclick.RunOptions(apply_limit=2))
+    assert visited == ["https://hh.ru/vacancy/0"]
+    assert [r["id"] for r in autoclick.store.pending()] == ["777"]
+
+
+def test_exception_after_click_reserves_slot_across_restart(batch_env, monkeypatch):
+    tried = []
+
+    def interrupted(page, cand, **kw):
+        autoclick.attempts.reserve(cand.id)
+        tried.append(cand.id)
+        raise TimeoutError
+
+    monkeypatch.setattr(autoclick, "apply_one", interrupted)
+    monkeypatch.setattr(autoclick, "HH_APPLY_ROLLING_CAP", 1)
+    autoclick._run_applications(None, autoclick.RunOptions(apply_limit=1))
+    autoclick._run_applications(None, autoclick.RunOptions(apply_limit=1))
+    assert tried == ["0"]
+    assert batch_env["quota"] == 0
+
+
 def test_apply_resets_the_unconfirmed_streak(batch_env, monkeypatch):
     """Отклик доказывает, что поток HH жив: серия «не подтвердилось» обнуляется, прогон идёт
     до цели (иначе он вставал бы на любом четвёртом отказе вперемешку с откликами)."""
@@ -1200,8 +1252,8 @@ def test_apply_resets_the_unconfirmed_streak(batch_env, monkeypatch):
         return out
 
     monkeypatch.setattr(autoclick, "apply_one", every_fifth)
-    assert autoclick._apply_batch(page=None, apply_limit=3, daily_cap=200) == 3
-    assert len(seq) == 15                 # 3 отклика × 5 карточек: до порога 5 не доходит
+    assert autoclick._apply_batch(page=None, apply_limit=15, daily_cap=200) == 3
+    assert len(seq) == 15                 # 12 спорных + 3 подтверждённых = 15 попыток
 
 
 @pytest.mark.parametrize("noise", [ApplyOutcome.FORM, ApplyOutcome.ALREADY])
@@ -1756,6 +1808,12 @@ def test_page_that_did_not_load_is_unknown_not_anonymous(monkeypatch):
     assert browser._session_state(object()) is browser.LoginState.UNKNOWN
 
 
+def test_regional_hh_subdomain_keeps_the_same_document():
+    assert browser._same_document("https://samara.hh.ru/", "https://hh.ru/") is True
+    assert browser._same_document("https://hh.ru/vacancy/1", "https://samara.hh.ru/vacancy/1") is True
+    assert browser._same_document("https://hh.ru.evil.example/", "https://hh.ru/") is False
+
+
 def test_login_page_url_is_anonymous(monkeypatch):
     monkeypatch.setattr(browser, "_goto", lambda *a, **k: True)
     assert (browser._session_state(_HomePage(url="https://hh.ru/account/login"))
@@ -1993,6 +2051,20 @@ class _VacancyPage:
         return None
 
 
+def test_inline_form_without_confirmation_is_not_queued_as_unfilled(batch_env, monkeypatch):
+    from hrwork.application.apply.forms import forms
+
+    monkeypatch.setattr(browser, "_goto", lambda *a, **k: True)
+    monkeypatch.setattr(autoclick, "FORMS_ENABLED", True)
+    monkeypatch.setattr(forms, "try_autofill", lambda *args: ApplyOutcome.UNCONFIRMED)
+    button = _FakeEl(text="Пройти тест", count=1)
+    page = _VacancyPage(button)
+    autoclick._run_applications(page, autoclick.RunOptions(apply_limit=1))
+    assert button.clicks == 1
+    assert batch_env["forms"] == []
+    assert batch_env["quota"] == 0
+
+
 def test_click_without_confirmation_is_unconfirmed_not_skip(monkeypatch):
     """Кликнули, а HH молчит -> UNCONFIRMED, НЕ общий skip.
 
@@ -2093,7 +2165,7 @@ def test_apply_worker_logs_a_failed_drain(monkeypatch, log_lines):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(autoclick, "_drain_pending", boom)
-    monkeypatch.setattr(apply_worker.ApplyWorker, "IDLE_TIMEOUT", 1)   # цикл отпустит поток
+    monkeypatch.setattr(apply_worker.ApplyWorker, "BROWSER_IDLE_TIMEOUT_S", 1)   # цикл отпустит поток
     worker = apply_worker.ApplyWorker(headless=True)
     worker.submit("1", "https://hh.ru/vacancy/1", "письмо", "Вакансия")
     for _ in range(200):                     # дренаж идёт ПОСЛЕ обработки задания

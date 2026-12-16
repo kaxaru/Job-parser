@@ -4,6 +4,7 @@ import json
 import time
 from collections.abc import Mapping
 from functools import lru_cache
+from itertools import chain
 from typing import Any, TypeGuard
 
 from hrwork.config import (
@@ -101,7 +102,7 @@ def _load_desc_cache_for(_path: str, _mtime_ns: int, _size: int) -> dict[str, di
                        'at': it.get('_enriched_at'),      # когда реально дозагружено (для max-age)
                        # грейд из карточки: у записи без опыта ключ пуст -> None, это штатно
                        'experience_id': (it.get('experience') or {}).get('id') or None}
-            for it in prior
+            for it in chain(prior, (c for r in prior for c in r.get('_copies', ())))
             if it.get('_enriched') and it.get('description_html')}
 
 

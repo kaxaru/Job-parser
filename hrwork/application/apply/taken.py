@@ -10,6 +10,7 @@
 """
 from pathlib import Path
 
+from hrwork.application.apply.runtime import attempts
 from hrwork.config import ACCOUNT, DATA_DIR
 from hrwork.domain.account import ACCOUNT_META_FILE, MAIN_CODE, accounts_dir
 from hrwork.infrastructure.storage import followup
@@ -38,6 +39,8 @@ def taken_by_others() -> dict[str, str]:
             out.setdefault(str(rec.get("id")), code)
         for rec in followup.load_pending(folder / followup.PENDING_FILE.name):
             out.setdefault(str(rec.get("id")), code)
+        for vid in attempts.recoveries(folder / attempts.ATTEMPTS_FILE.name):
+            out.setdefault(vid, code)
     return out
 
 

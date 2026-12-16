@@ -100,6 +100,32 @@ def test_enrich_stops_after_consecutive_empty(monkeypatch):
     assert "5 карточек подряд без описания" in (client.enrich_error or "")
 
 
+def test_enrich_caps_simultaneous_card_requests(monkeypatch):
+    """P1.1, 15.12.2026: при HH_CONCURRENCY=40 первая пачка из 160 карточек ушла 40
+    одновременными запросами, HH ответил HTML без состояния на всех, и enrich встал.
+    У карточек свой потолок, независимый от веера поиска."""
+    monkeypatch.setattr(hh, "CFG", hh.HhCfg(enrich_concurrency=2))
+    client = HHHtmlClient()
+    active = 0
+    peak = 0
+
+    async def slow(vac_id):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+        return True
+
+    monkeypatch.setattr(client, "_enrich", slow)
+    monkeypatch.setattr(storage, "load_desc_cache", lambda: {})
+    records = [_rec(vid=str(i), req="", desc="") for i in range(10)]
+
+    asyncio.run(client.run_enrich(records))
+
+    assert peak == 2
+
+
 def test_enrich_success_overwrites(monkeypatch):
     client = HHHtmlClient()
     rec = _rec()

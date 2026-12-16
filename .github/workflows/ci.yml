@@ -111,6 +111,44 @@ jobs:
       # collect() на фейковом Source. Внешняя сеть/БД не нужны, поэтому идут в этой же job.
       - run: pytest -q -m integration
 
+  # ── Windows: изолированные рантайм-сценарии без реального HH ──
+  #     * lock/watchdog: файлы и temp-профиль, никаких Playwright-навигаций;
+  #     * run_hidden.vbs: временный .bat возвращает 7, обёртка обязана дождаться и вернуть 7;
+  #     * git-хуки: системный Python 3.11 в PATH, но `tools/venv_python.py` обязан выбрать
+  #       проектный .venv3 с Python 3.10 — иначе pre-commit проверяет не то окружение.
+  windows-runtime:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Create project .venv3
+        shell: pwsh
+        run: |
+          python -m venv .venv3
+          .venv3\Scripts\python.exe -m pip install --upgrade pip
+          .venv3\Scripts\python.exe -m pip install -r requirements-dev.txt
+      - name: Make the system Python a different version
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Hooks resolve the project venv, not the system Python
+        shell: pwsh
+        run: |
+          python -c "import sys; assert sys.version_info[:2] == (3, 11), sys.version"
+          python tools\venv_python.py -c "import sys; assert sys.version_info[:2] == (3, 10), sys.version"
+          python tools\venv_python.py tools\check_venv.py
+          .venv3\Scripts\python.exe -m pre_commit install
+          .venv3\Scripts\python.exe -m pre_commit run venv-guard --all-files
+      - name: Isolated lock, watchdog and hidden launch
+        shell: pwsh
+        run: |
+          .venv3\Scripts\python.exe -m pytest -q tests/backend/application/test_autoclick.py -k "lock or watchdog"
+          .venv3\Scripts\python.exe -m pytest -q tests/backend/infrastructure/test_marks_lock.py tests/backend/test_windows_runtime.py
+
   # ── JS-линтер: Biome по клиентским скриптам ленты/дашборда (корень репо) ──
   biome:
     runs-on: ubuntu-latest

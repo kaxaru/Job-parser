@@ -21,6 +21,7 @@ from hrwork.application.apply import autoclick
 from hrwork.application.apply.outcome import ApplyOutcome
 from hrwork.infrastructure.storage import followup
 
+pytestmark = pytest.mark.usefixtures("isolated_attempts")
 VACANCY_URL = "https://hh.ru/vacancy/777"
 
 
@@ -45,6 +46,14 @@ def test_feed_apply_journals_employer_from_the_vacancy_cache(journal, monkeypatc
                         {"777": ("Python-разработчик", "ООО Ромашка")})
     autoclick._apply_one_vacancy(None, "777", VACANCY_URL, "", name="Python-разработчик")
     assert journal == [("777", "Python-разработчик", VACANCY_URL, "ООО Ромашка")]
+
+
+def test_direct_feed_apply_respects_rolling_cap(journal, monkeypatch):
+    monkeypatch.setattr(autoclick, "HH_APPLY_ROLLING_CAP", 1)
+    monkeypatch.setattr(autoclick.store, "applied_log", lambda: _recent_applies(1))
+    result = autoclick._apply_one_vacancy(None, "777", VACANCY_URL, "")
+    assert result["status"] == "error"
+    assert journal == []
 
 
 def test_feed_apply_journals_explicit_employer(journal):
@@ -127,7 +136,7 @@ def _outcomes(monkeypatch, by_id: dict[str, str]) -> list[str]:
     """Заглушка отклика: исход задаётся по id вакансии. Возвращает список попыток."""
     tried: list[str] = []
 
-    def one(page, vid, url, cover_text, name="", employer=""):
+    def one(page, vid, url, cover_text, name="", employer="", **kwargs):
         tried.append(str(vid))
         return {"status": by_id[str(vid)], "letter": False}
 
@@ -142,6 +151,24 @@ def test_only_applied_outcomes_are_counted(queue, monkeypatch):
     _outcomes(monkeypatch, {"1": "applied", "2": "skip", "3": "form"})
     assert autoclick._drain_pending(page=None, daily_cap=200) == 1
     assert queue.load_pending() == []          # исход дошёл до всех трёх — очередь пуста
+
+
+def test_restart_after_possible_send_does_not_repeat_click(queue, monkeypatch):
+    queue.enqueue_pending("1", "u1", "n1", "c1")
+    clicks = []
+
+    def crash(page, cand, **kwargs):
+        autoclick.attempts.reserve(cand.id)
+        clicks.append(cand.id)
+        raise SystemExit(7)
+
+    monkeypatch.setattr(autoclick, "apply_one", crash)
+    with pytest.raises(SystemExit):
+        autoclick._drain_pending(None, 200)
+    assert autoclick._drain_pending(None, 200) == 0
+    assert clicks == ["1"]
+    assert autoclick.attempts.pending("1") is True
+    assert queue.load_pending() == []
 
 
 def test_failed_item_returns_to_the_queue_whole(queue, monkeypatch):
@@ -221,7 +248,7 @@ def test_drain_passes_employer_from_the_queue_record(queue, monkeypatch):
                            "employer": "ООО Ромашка"})
     got: list[str] = []
 
-    def one(page, vid, url, cover_text, name="", employer=""):
+    def one(page, vid, url, cover_text, name="", employer="", **kwargs):
         got.append(employer)
         return {"status": "applied", "letter": False}
 

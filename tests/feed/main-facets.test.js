@@ -76,8 +76,13 @@ describe('восстановление формы после reload и фасе�
     dom.cityInput.dispatch('input');
     await new Promise(resolve => setTimeout(resolve, 200));   /* дебаунс ввода города */
 
+    /* R2-P2.2: источник, недоступная страна и точный город меняются ОДНИМ обновлением.
+       Счётчик перерисовывается только View.render — по числу его записей видно, что
+       промежуточных рендеров (сначала новый портал со старым городом/страной) нет. */
+    const writes = dom.counterWrites;
     dom.sourceSel.value = 'hirify';
     dom.sourceSel.dispatch('change');
+    assert.equal(dom.counterWrites, writes + 1, 'ровно один ре-рендер на смену портала');
 
     assert.equal(box('Германия').checked, false, 'страны нет у нового портала — снята');
     assert.equal(box('Германия').hidden, true);
@@ -85,5 +90,8 @@ describe('восстановление формы после reload и фасе�
     assert.equal(dom.countrySummary.classList.contains('active'), false);
     assert.equal(dom.cityInput.value, '', 'точный город чужого портала снят');
     assert.deepEqual(cityOptions(), ['Варшава']);
+    /* 2 группы: портал hirify + восстановленный формат day (его тест не сбрасывал). */
+    assert.equal(dom.element('filters-count').textContent, '2');
+    assert.equal(dom.counterText, 'Показано 1 из 3', 'счётчик увидел итоговое состояние сразу');
   });
 });

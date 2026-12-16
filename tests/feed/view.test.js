@@ -17,7 +17,8 @@ globalThis.document = {
 };
 globalThis.window = { matchMedia: () => ({ matches: false }) };
 
-const { setStale, statusBadge, accountBadge, setAccounts, salLine, subLine } =
+const { setStale, statusBadge, accountBadge, setAccounts, salLine, subLine,
+  matchBadge, matchExplainHTML, toggleMatchPanel } =
   await import('../../src/feed/view.js');
 
 const withChat = chat => ({
@@ -53,6 +54,11 @@ describe('statusBadge — превью чата в подсказке бейдж
     const html = statusBadge(withChat({ needs_reply: true, sender: 'bot', label: 'ответ' }));
     assert.equal(html, '<span class="status-badge" style="background:#6C7885"'
                      + ' title="">🤖 ответ</span>');
+  });
+  it('IDEA.2: впервые замеченная карточка несёт бейдж «новое»', () => {
+    const html = statusBadge({ ...withChat(null), _new: true });
+    assert.equal(html, '<span class="status-badge" style="background:#2D7D6E"'
+                     + ' title="Впервые замечена после прошлого визита; перенос из кеша новой не считается">🆕 новое</span>');
   });
 });
 
@@ -218,5 +224,195 @@ describe('subLine / salLine — общие строки двух поверхн�
   it('salLine: без суммы строка начинается с грейда, висящего разделителя нет', () => {
     assert.equal(salLine({ exp: '3–6 лет' }), '3–6 лет');
     assert.equal(salLine({ exp: '' }), '');
+  });
+});
+
+/* ── Раскрытие «почему такой процент» (IDEA.3) ──
+   Строки-литералы, а не сборка из тех же функций: тест обязан поймать сдвиг разметки
+   и потерянное экранирование. Цвет тега (`tagInk`) зависит от темы и здесь не проверяется —
+   в третьем тесте он снят регуляркой, чтобы сравнивать текст и веса навыков. */
+describe('matchExplainHTML — раскрытие расчёта совпадения', () => {
+  it('экранирует пробелы, роль, грейд и язык; чужие техи — в «Пробелах»', () => {
+    const html = matchExplainHTML({
+      id: '42', techs: ['Java', '<img src=x onerror=1>'], title_langs: ['C++<x>'],
+      role: '<b>роль</b>', exp_id: 'unknown-grade', exp: '<b>опыт</b>', remote_any: false,
+    });
+    assert.equal(html,
+      '<p class="insight-note match-explain-formula">(стек 0 + опыт 12.5 + удалёнка 0)'
+      + ' × язык 0.1 × роль 0.5 ≈ 1%</p>'
+      + '<div class="insight-grid match-explain-grid">'
+      + '<div class="match-explain-block">'
+      + '<p class="match-explain-line"><span class="match-explain-label">Стек</span>'
+      + ' <strong>0/60</strong> <span class="insight-note">Покрыто требований 0% · ядро 0 из 3</span></p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Совпало</span>'
+      + ' <span class="tags match-explain-tags"><span class="insight-note">нет</span></span></p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Пробелы</span>'
+      + ' <span class="tags match-explain-tags"><span class="tag match-gap">Java</span>'
+      + ' <span class="tag match-gap">&lt;img src=x onerror=1&gt;</span></span></p>'
+      + '</div>'
+      + '<div class="match-explain-block">'
+      + '<p class="match-explain-line"><span class="match-explain-label">Язык</span>'
+      + ' <strong>×0.1</strong> <span class="insight-warning">чужой язык: C++&lt;x&gt;</span>'
+      + ' <span class="insight-note">(в названии)</span></p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Роль</span>'
+      + ' <strong>×0.5</strong> &lt;b&gt;роль&lt;/b&gt;'
+      + ' <span class="insight-note">— вне профиля, нейтральный множитель</span></p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Опыт</span>'
+      + ' <strong>12.5/25</strong> &lt;b&gt;опыт&lt;/b&gt;'
+      + ' <span class="insight-note">— нейтральный множитель</span></p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Удалёнка</span>'
+      + ' <strong>0/15</strong> <span class="insight-note">не удалённая</span></p>'
+      + '</div></div>');
+  });
+
+  it('свой язык из названия показан зелёным и с источником', () => {
+    const html = matchExplainHTML({
+      id: '7', techs: ['Java'], title_langs: ['Python'], role: 'Backend',
+      exp_id: 'between1And3', exp: '1–3 года', remote_any: true,
+    });
+    assert.equal(html,
+      '<p class="insight-note match-explain-formula">(стек 0 + опыт 25 + удалёнка 15)'
+      + ' × язык 1 × роль 1 ≈ 40%</p>'
+      + '<div class="insight-grid match-explain-grid">'
+      + '<div class="match-explain-block">'
+      + '<p class="match-explain-line"><span class="match-explain-label">Стек</span>'
+      + ' <strong>0/60</strong> <span class="insight-note">Покрыто требований 0% · ядро 0 из 3</span></p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Совпало</span>'
+      + ' <span class="tags match-explain-tags"><span class="insight-note">нет</span></span></p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Пробелы</span>'
+      + ' <span class="tags match-explain-tags"><span class="tag match-gap">Java</span></span></p>'
+      + '</div>'
+      + '<div class="match-explain-block">'
+      + '<p class="match-explain-line"><span class="match-explain-label">Язык</span>'
+      + ' <strong>×1</strong> <span class="insight-good">свой язык: Python</span>'
+      + ' <span class="insight-note">(в названии)</span></p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Роль</span>'
+      + ' <strong>×1</strong> Backend</p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Опыт</span>'
+      + ' <strong>25/25</strong> 1–3 года</p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Удалёнка</span>'
+      + ' <strong>15/15</strong> <span class="insight-note">удалённая работа</span></p>'
+      + '</div></div>');
+  });
+
+  it('смежный навык показывает свой вес, ядро — без веса', () => {
+    const html = matchExplainHTML({
+      id: '9', techs: ['Docker', 'Python'], title_langs: [], role: 'Backend',
+      exp_id: 'between1And3', exp: '1–3 года', remote_any: true,
+    }).replace(/ style="color:#[0-9a-f]{6}"/g, '');
+    assert.equal(html,
+      '<p class="insight-note match-explain-formula">(стек 25.7 + опыт 25 + удалёнка 15)'
+      + ' × язык 1 × роль 1 ≈ 66%</p>'
+      + '<div class="insight-grid match-explain-grid">'
+      + '<div class="match-explain-block">'
+      + '<p class="match-explain-line"><span class="match-explain-label">Стек</span>'
+      + ' <strong>25.7/60</strong>'
+      + ' <span class="insight-note">Покрыто требований 60% · ядро 1 из 3</span></p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Совпало</span>'
+      + ' <span class="tags match-explain-tags">'
+      + '<span class="tag match-hit">Docker<span class="match-weight"> ×0.2</span></span>'
+      + ' <span class="tag match-hit">Python</span></span></p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Пробелы</span>'
+      + ' <span class="tags match-explain-tags"><span class="insight-note">нет</span></span></p>'
+      + '</div>'
+      + '<div class="match-explain-block">'
+      + '<p class="match-explain-line"><span class="match-explain-label">Язык</span>'
+      + ' <strong>×1</strong> <span class="insight-good">свой язык: Python</span>'
+      + ' <span class="insight-note">(в стеке)</span></p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Роль</span>'
+      + ' <strong>×1</strong> Backend</p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Опыт</span>'
+      + ' <strong>25/25</strong> 1–3 года</p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Удалёнка</span>'
+      + ' <strong>15/15</strong> <span class="insight-note">удалённая работа</span></p>'
+      + '</div></div>');
+  });
+});
+
+describe('matchBadge — кнопка раскрытия в карточке', () => {
+  it('карточка получает кнопку с aria-expanded/aria-controls, модалка — прежнюю плашку', () => {
+    const v = {
+      id: '42', techs: ['Python', 'FastAPI', 'Docker', 'PostgreSQL'], title_langs: [],
+      role: 'Backend', exp_id: 'between1And3', remote_any: true,
+    };
+    assert.equal(matchBadge(v, true),
+      '<button type="button" class="match-badge match-badge-btn" id="match-badge-42"'
+      + ' style="background:hsl(135, 74%, 44%);color:#07080b"'
+      + ' aria-expanded="false" aria-controls="match-explain-42"'
+      + ' aria-label="Совпадение с резюме 93% — раскрыть или скрыть расчёт"'
+      + ' title="Совпадение с резюме 93% — стек 53/60 · опыт 25/25 · удалёнка 15/15'
+      + ' · язык ×1 · роль ×1">93%</button>');
+    assert.equal(matchBadge(v),
+      '<span class="match-badge" style="background:hsl(135, 74%, 44%);color:#07080b"'
+      + ' title="Совпадение с резюме 93% — стек 53/60 · опыт 25/25 · удалёнка 15/15'
+      + ' · язык ×1 · роль ×1">93%</span>');
+  });
+});
+
+describe('toggleMatchPanel — раскрытие по нажатию', () => {
+  const panel = () => ({ hidden: true, dataset: {}, innerHTML: '' });
+  const button = () => {
+    const attrs = new Map([['aria-expanded', 'false']]);
+    return {
+      getAttribute: k => (attrs.has(k) ? attrs.get(k) : null),
+      setAttribute: (k, value) => attrs.set(k, String(value)),
+    };
+  };
+  const card = p => ({ querySelector: selector => (selector === '.match-explain' ? p : null) });
+  const v = {
+    id: '5', techs: [], title_langs: [], role: 'Backend',
+    exp_id: 'between1And3', exp: '1–3 года', remote_any: true,
+  };
+
+  it('открывает панель, ставит aria-expanded и строит текст расчёта', () => {
+    const p = panel(); const b = button();
+    toggleMatchPanel(b, card(p), v);
+    assert.equal(p.hidden, false);
+    assert.equal(b.getAttribute('aria-expanded'), 'true');
+    assert.equal(p.innerHTML,
+      '<p class="insight-note match-explain-formula">(стек 0 + опыт 25 + удалёнка 15)'
+      + ' × язык 0.5 × роль 1 ≈ 20%</p>'
+      + '<div class="insight-grid match-explain-grid">'
+      + '<div class="match-explain-block">'
+      + '<p class="match-explain-line"><span class="match-explain-label">Стек</span>'
+      + ' <strong>0/60</strong> <span class="insight-note">стек вакансии не назван</span></p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Совпало</span>'
+      + ' <span class="tags match-explain-tags"><span class="insight-note">нет</span></span></p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Пробелы</span>'
+      + ' <span class="tags match-explain-tags"><span class="insight-note">нет</span></span></p>'
+      + '</div>'
+      + '<div class="match-explain-block">'
+      + '<p class="match-explain-line"><span class="match-explain-label">Язык</span>'
+      + ' <strong>×0.5</strong>'
+      + ' <span class="insight-note">язык не назван — нейтральный множитель</span></p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Роль</span>'
+      + ' <strong>×1</strong> Backend</p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Опыт</span>'
+      + ' <strong>25/25</strong> 1–3 года</p>'
+      + '<p class="match-explain-line"><span class="match-explain-label">Удалёнка</span>'
+      + ' <strong>15/15</strong> <span class="insight-note">удалённая работа</span></p>'
+      + '</div></div>');
+  });
+
+  it('повторное нажатие закрывает, содержимое не пересобирается заново', () => {
+    const p = panel(); const b = button(); const c = card(p);
+    toggleMatchPanel(b, c, v);
+    const built = p.innerHTML;
+    toggleMatchPanel(b, c, v);
+    assert.equal(p.hidden, true);
+    assert.equal(b.getAttribute('aria-expanded'), 'false');
+    assert.equal(p.innerHTML, built);
+    p.innerHTML = 'CACHED';
+    toggleMatchPanel(b, c, v);
+    assert.equal(p.hidden, false);
+    assert.equal(p.innerHTML, 'CACHED');
+  });
+
+  it('без вакансии панель не открывается', () => {
+    const p = panel(); const b = button();
+    toggleMatchPanel(b, card(p), null);
+    assert.equal(p.hidden, true);
+    assert.equal(b.getAttribute('aria-expanded'), 'false');
+    assert.equal(p.innerHTML, '');
   });
 });

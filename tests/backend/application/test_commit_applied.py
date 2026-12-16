@@ -19,7 +19,7 @@ from hrwork.application.apply.outcome import ApplyChannel
 from hrwork.application.apply.runtime import lock
 from hrwork.application.apply.runtime.store import ApplicationStore
 
-pytestmark = pytest.mark.usefixtures("apply_defaults")
+pytestmark = pytest.mark.usefixtures("apply_defaults", "isolated_attempts")
 
 CRON_APPLY = "1"
 FEED_APPLY = "777"
@@ -75,6 +75,36 @@ def test_commit_applied_drops_the_form_before_marking(facade):
     ]
 
 
+@pytest.mark.parametrize("interrupt", ["mark_applied", "bump_quota", "log_applied"])
+def test_restart_finishes_receipt_once_after_interrupted_commit(tmp_path, monkeypatch, interrupt):
+    """Сбой после любой записи не даёт повторной отправки и двойного учёта."""
+    from hrwork.application.apply.runtime.budget import ApplyBudget
+    from hrwork.infrastructure.storage import followup, marks
+
+    monkeypatch.setattr(marks, "MARKS_FILE", tmp_path / "marks.json")
+    monkeypatch.setattr(followup, "FORM_VACANCIES_FILE", tmp_path / "forms.json")
+    writer = ApplicationStore()
+    writer.add_form("111", "Backend", "https://hh.ru/vacancy/111")
+    original = getattr(writer, interrupt)
+
+    def crash(*args):
+        original(*args)
+        raise SystemExit(7)
+
+    monkeypatch.setattr(writer, interrupt, crash)
+    with pytest.raises(SystemExit):
+        writer.commit_applied("111", name="Backend", url="https://hh.ru/vacancy/111",
+                              employer="Компания", via=ApplyChannel.CRON, drop_form=True)
+
+    assert ApplyBudget.open(200, 45).remaining == 44
+    assert ApplyBudget.open(200, 45).remaining == 44
+    reopened = ApplicationStore()
+    assert reopened.forms() == {}
+    assert reopened.marks() == {"111": "applied"}
+    assert reopened.applied_today() == 1
+    assert [(r["id"], r["employer"]) for r in reopened.applied_log()] == [("111", "Компания")]
+
+
 # ── Три боевых пути приходят в точку с одним набором полей ──
 @pytest.fixture
 def three_paths(monkeypatch):
@@ -110,7 +140,7 @@ def three_paths(monkeypatch):
                         type(sys)("playwright.sync_api"))
     sys.modules["playwright.sync_api"].sync_playwright = contextlib.nullcontext
     monkeypatch.setattr(forms, "FORMS_ENABLED", True)
-    monkeypatch.setattr(forms, "try_autofill", lambda *a, **k: True)
+    monkeypatch.setattr(forms, "try_autofill", lambda *a, **k: autoclick.ApplyOutcome.APPLIED)
     monkeypatch.setattr(forms, "_open_form", lambda *a: None)
     monkeypatch.setattr(forms.time, "sleep", lambda *a: None)
     monkeypatch.setattr(forms.store, "forms",

@@ -46,6 +46,12 @@ def test_unknown_is_a_service_name_not_a_portal():
     ("hirifyy", "hirifyy"),      # опечатка не выдаёт себя за HH и видна отдельным бакетом
     ("HH", "HH"),                # регистр сохраняется: имена порталов точные
     (123, "unknown"),            # битый JSON вместо строки не роняет загрузку кеша
+    # P1.5: пустое по truthiness, но НЕ строка — это битый JSON, а не «поля нет».
+    # Выдать его за HH значило бы пустить запись в необратимый автоотклик.
+    (0, "unknown"),
+    (False, "unknown"),
+    ([], "unknown"),
+    ({}, "unknown"),
 ])
 def test_parse_source_name(value, expected):
     assert parse_source_name(value) == expected

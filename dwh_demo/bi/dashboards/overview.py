@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from etl.domain import EXPERIENCE, NO_EXPERIENCE_LABEL
+from etl.domain import EXPERIENCE, NO_CITY_LABEL, NO_EXPERIENCE_LABEL
 
 from ..client import MetabaseClient
 from ..config import PG_ENGINE, PG_NAME
@@ -11,9 +11,13 @@ from .base import REMOTE_LIKE, RUB, bar, layout, text_tag
 
 TITLE = "HH — рынок труда (Python / Data Engineer)"
 P_CITY, P_EXP = "p_city", "p_exp"
+# Локация без города — бакет, а не выпадение из среза, ровно как в `mart.city_stats`
+# (`LEFT JOIN` + `coalesce`). Голый `c.name` терял 1 301 вакансию из города-топа, а фильтр
+# не мог выбрать бакет «не указана» вообще: NULL не равен ничему.
+CITY_BUCKET = "coalesce(c.name, '" + NO_CITY_LABEL + "')"
 # Предикат опыта нормализует колонку ТАК ЖЕ, как витрина: у 19 % вакансий опыт не указан,
 # и `v.experience = {{experience}}` до них не добирается — NULL не равен ничему.
-F = ("[[ AND c.name = {{city}} ]] "
+F = ("[[ AND " + CITY_BUCKET + " = {{city}} ]] "
      "[[ AND coalesce(nullif(v.experience, ''), '" + NO_EXPERIENCE_LABEL + "') = {{experience}} ]]")
 # Единый источник меток опыта — справочник домена (не дублируем, чтобы не было дрейфа),
 # плюс бакет «не указан»: без него фильтр не достаёт пятую часть выборки (аудит 09.08.2026).
@@ -70,17 +74,28 @@ class OverviewDashboard:
                      f"JOIN core.employers e ON e.id=v.employer_id "
                      f"LEFT JOIN core.cities c ON c.id=v.city_id WHERE 1=1 {F} "
                      f"GROUP BY e.name ORDER BY vacancies DESC LIMIT 15", "row", bar("employer", "vacancies"))
+        # Группировка обязана быть тем же бакетом, что в `mart.city_stats`: иначе
+        # распределение ДО ограничения топ-15 теряет вакансии без локации, а сумма
+        # `vacancies` по карточке не сходится со `source_stats` на том же дашборде.
+        # Вторичный ключ `city` фиксирует состав топа на равных `vacancies` — без него
+        # 15-я строка выбирается произвольно и может смениться между прогонами.
         c_city = card(f"Города (топ-15): вакансии, з/п, «{REMOTE_LIKE}»{RUB}",
-                      f"SELECT c.name AS city, count(*) AS vacancies, "
+                      f"SELECT {CITY_BUCKET} AS city, count(*) AS vacancies, "
                       f"count(*) FILTER (WHERE {_RUB_ROWS}) AS with_salary_rub, "
                       f"round(avg(v.salary_max_rub) FILTER (WHERE {_RUB_ROWS})) AS avg_salary_max_rub, "
                       f"round(100.0*count(*) FILTER (WHERE v.is_remote)/count(*),1) AS remote_like_share_pct "
-                      f"FROM core.vacancies v JOIN core.cities c ON c.id=v.city_id WHERE 1=1 {F} "
-                      f"GROUP BY c.name ORDER BY vacancies DESC LIMIT 15", "table")
+                      f"FROM core.vacancies v LEFT JOIN core.cities c ON c.id=v.city_id WHERE 1=1 {F} "
+                      f"GROUP BY {CITY_BUCKET} ORDER BY vacancies DESC, city LIMIT 15", "table")
 
-        cities = [r[0] for r in client.run_sql(
-            pg, "SELECT c.name FROM core.vacancies v JOIN core.cities c ON c.id=v.city_id "
-                "GROUP BY c.name ORDER BY count(*) DESC LIMIT 40")]
+        # Список фильтра строится по всему распределению (не по топ-15 карточки), чтобы
+        # выбранный город не исчезал из выпадающего списка; бакет «не указана» добавляется
+        # безусловно — иначе в него нельзя попасть фильтром.
+        cities: list[str] = [str(r[0]) for r in client.run_sql(
+            pg, f"SELECT {CITY_BUCKET} AS city FROM core.vacancies v "
+                f"LEFT JOIN core.cities c ON c.id=v.city_id "
+                f"GROUP BY {CITY_BUCKET} ORDER BY count(*) DESC, city LIMIT 40")]
+        if NO_CITY_LABEL not in cities:
+            cities.append(NO_CITY_LABEL)
         params = [
             {"id": P_CITY, "name": "Город", "slug": "city", "type": "string/=", "sectionId": "string",
              "values_source_type": "static-list", "values_source_config": {"values": cities}},

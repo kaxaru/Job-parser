@@ -9,7 +9,7 @@
 стримит stdlib через super().do_GET().
 
   GET  /api/marks   -> текущий marks.json
-  POST /api/marks   -> перезаписать marks.json (тело — JSON {id: status})
+  POST /api/marks   -> изменения отметок (тело — JSON {"set": {id: status}, "remove": [id]})
   GET  /api/search  -> PG full-text (tsvector), ранжированный JSON
 Источник правды на диске (data/marks.json) переживает пересбор данных.
 """
@@ -27,6 +27,7 @@ from threading import Lock
 from typing import Any, NamedTuple
 from urllib.parse import parse_qs, urlparse, urlsplit
 
+from hrwork.application import health, kanban, review, vacancy_history
 from hrwork.application.apply import crm
 from hrwork.application.apply.chat import chat_class
 from hrwork.application.apply.forms.form_status import FormSweepStatus
@@ -44,12 +45,18 @@ _API_APPLIED = "/api/applied"      # журнал откликов (крон+л�
 _API_CHATS = "/api/chats"          # переписка: что ответил работодатель и ждёт ли он ответа
 _API_ACCOUNTS = "/api/accounts"    # аккаунты hh.ru: код, метка, состояние входа, число откликов (RFC-004)
 _API_HEALTH = "/api/health"        # отчёт последнего сбора: статус, возраст кеша, источники
+_API_HEALTH_HISTORY = "/api/health/history"
+_API_HISTORY = "/api/history"
+_API_KANBAN = "/api/kanban"
+_API_REVIEW = "/api/review"
+_API_REPLIES = "/api/replies"
 _SRC_DIR = DATA_DIR.parent / "src"          # фронт-исходники (страница поиска)
 # Маркер в src/search.html, который `_search_page` заменяет опциями порталов из config.SOURCES.
 _SOURCE_OPTIONS_MARK = "<!-- SOURCE_OPTIONS -->"
 _GZIP_EXT = {".html", ".js", ".css", ".json", ".svg", ".txt"}   # текст -> жмём
 _MAX_BODY = 1 << 20                          # 1 МБ — потолок тела POST (marks.json мал)
 _MAX_EMPLOYER = 200                          # потолок работодателя (см. _clean_line)
+_MAX_OPERATION = 120                         # потолок operation_id: ключ дедупа, а не текст
 
 # Управляющие символы: C0 + DEL + C1 и bidi-переопределения (U+202A..U+202E, U+2066..U+2069).
 # Первые ломают построчный разбор журнала откликов, вторые переворачивают показ названия
@@ -228,7 +235,7 @@ class _Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         # POST здесь ДЕЙСТВУЕТ: /api/apply шлёт необратимый отклик работодателю,
-        # /api/marks перезаписывает журнал отметок целиком. До 08.08.2026 источник запроса
+        # /api/marks меняет отметки. До 08.08.2026 источник запроса
         # не проверялся, и любая открытая вкладка могла отправить и то, и другое —
         # simple request без preflight (аудит 08.08, п.1 и п.4).
         if not self._host_ok():
@@ -243,6 +250,12 @@ class _Handler(SimpleHTTPRequestHandler):
             return self._write(self._marks_post())
         if path == _API_APPLY:
             return self._write(self._apply_post())
+        if path in (_API_REVIEW, _API_KANBAN):
+            payload = self._read_object()
+            if isinstance(payload, Resp):
+                return self._write(payload)
+            update = review.resolve_review if path == _API_REVIEW else kanban.update
+            return self._write(_json(*update(payload)))
         return self._write(Resp(404))
 
     def _path(self) -> str:
@@ -328,49 +341,92 @@ class _Handler(SimpleHTTPRequestHandler):
         самого сервера клиент увидит отказом соединения."""
         return _json(200, _health_payload())
 
-    def _marks_post(self) -> Resp:
+    def _health_history_get(self) -> Resp:
+        return _json(200, health.health_history())
+
+    def _history_get(self) -> Resp:
+        ids = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("id", [])
+        if len(ids) != 1 or not ids[0].strip() or len(ids[0]) > 1024:
+            return _json(400, {"error": "expected one vacancy id"})
+        return _json(200, vacancy_history.history(ids[0]))
+
+    def _kanban_get(self) -> Resp:
+        return _json(200, kanban.board())
+
+    def _replies_get(self) -> Resp:
+        """Не /api/chats: после нашего ответа переписка там может исчезнуть.
+        Для сравнения резюме достаточно факта входящего, текст и контакты не отдаём."""
+        replies: dict[str, dict[str, bool]] = {}
+        for vid, per in crm.chat_messages().items():
+            for code, chat in per.items():
+                if any(isinstance(m, dict) and not m.get("mine") and not m.get("bot")
+                       and str(m.get("text") or "").strip() for m in chat.get("messages") or []):
+                    replies.setdefault(vid, {})[code] = True
+        return _json(200, replies)
+
+    def _review_get(self) -> Resp:
+        return _json(200, review.review_queue())
+
+    def _read_object(self, *, plain_errors: bool = False) -> dict[str, Any] | Resp:
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             return Resp(400, b"bad content-length")
-        if n > _MAX_BODY:
-            return Resp(413, b"payload too large")
-        try:
-            marks = json.loads(self.rfile.read(n) if n else b"{}")
-        except json.JSONDecodeError:
-            return Resp(400, b"bad json")
-        if not isinstance(marks, dict):
-            return Resp(400, b"expected object")
-        store.set_marks(marks)
-        return Resp(204)
-
-    def _apply_post(self) -> Resp:
-        """POST /api/apply {id, url, cover, name, employer} -> отклик в фоне через Playwright.
-        Тело: JSON. Ответ: {status, letter}, где `status` — код `ApplyOutcome` (applied|already|
-        form|skip|captcha) от воркера ИЛИ `TransportStatus` (queued|busy|no-session|taken|error).
-        Оба типа живут в `apply/outcome.py`, подписи для ленты — `outcome.APPLY_LABELS`
-        (инжектятся в `feed-data.js`). Значения wire не меняются: их читает `src/feed`.
-        Отклик реальный и небыстрый (браузер + DDoS-Guard) — клиент ждёт."""
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
+        if n < 0:   # read(-1) ждал бы закрытия соединения вместо ответа
             return Resp(400, b"bad content-length")
         if n > _MAX_BODY:
             return Resp(413, b"payload too large")
         try:
             body = json.loads(self.rfile.read(n) if n else b"{}")
-        except json.JSONDecodeError:
-            return _json(400, {"error": "bad json"})
-        if not isinstance(body, dict):
-            return _json(400, {"error": "expected object"})
+        except (ValueError, RecursionError):
+            error = "bad json"
+        else:
+            if isinstance(body, dict):
+                return body
+            error = "expected object"
+        return Resp(400, error.encode()) if plain_errors else _json(400, {"error": error})
+
+    def _marks_post(self) -> Resp:
+        marks = self._read_object(plain_errors=True)
+        if isinstance(marks, Resp):
+            return marks
+        updates = marks.get("set", {})
+        removed = marks.get("remove", [])
+        if (set(marks) - {"set", "remove"}
+                or not isinstance(updates, dict)
+                or not isinstance(removed, list)
+                or not all(isinstance(vid, str) for vid in removed)
+                or set(updates) & set(removed)):   # одна метка не может быть set и remove сразу
+            return Resp(400, b"bad marks patch")
+        if not updates and not removed:
+            return Resp(204)          # пустой патч не переписывает marks.json зря
+        store.apply_marks(updates, removed)
+        return Resp(204)
+
+    def _apply_post(self) -> Resp:
+        """POST /api/apply {id, url, cover, name, employer, operation_id} -> отклик через Playwright.
+        Тело: JSON. Ответ: {status, letter, operation_id}, где `status` — код `ApplyOutcome`
+        (applied|already|form|skip|unconfirmed|captcha) от воркера ИЛИ `TransportStatus`
+        (queued|busy|no-session|taken|error|pending|running|unknown).
+        Оба типа живут в `apply/outcome.py`, подписи для ленты — `outcome.APPLY_LABELS`
+        (инжектятся в `feed-data.js`). `operation_id` — стабильный ключ попытки: повтор с ним
+        возвращает состояние той же операции (P1.8), а не создаёт второй отклик.
+        Отклик реальный и небыстрый (браузер + DDoS-Guard) — клиент ждёт."""
+        body = self._read_object()
+        if isinstance(body, Resp):
+            return body
         vid = str(body.get("id") or "").strip()
         if not vid:
             return _json(400, {"error": "no id"})
+        # Стабильный ключ операции для дедупа повторов (P1.8). Старый клиент его не шлёт —
+        # тогда ключом становится id вакансии: повтор после таймаута не создаст второй клик.
+        operation_id = _clean_line(body.get("operation_id"), _MAX_OPERATION) or vid
         from hrwork.application.apply import taken
         if (owner := taken.taken_by_others().get(vid)) is not None:
             # RFC-004: на вакансию уже откликнулся другой аккаунт (или она в его очереди) —
             # до браузера и до очереди ожидания, чтобы клик не лёг туда «до лучших времён».
-            return _json(200, {"status": TransportStatus.TAKEN.code, "owner": owner, "letter": False})
+            return _json(200, {"status": TransportStatus.TAKEN.code, "operation_id": operation_id,
+                               "owner": owner, "letter": False})
         try:
             # тёплый воркер: один браузер переиспользуется между кликами, закрывается
             # по простою (не поднимаем Playwright заново на каждый отклик).
@@ -383,16 +439,20 @@ class _Handler(SimpleHTTPRequestHandler):
             # Компромисс: `name`/`url` уезжают в тот же журнал без `_clean_line` — это
             # поведение существующих полей, менять его в правке про employer не стали.
             employer = _clean_line(body.get("employer"), _MAX_EMPLOYER)
-            res = get_apply_worker().submit(vid, url, cover, name, employer)
+            res = get_apply_worker().submit(vid, url, cover, name, employer,
+                                            operation_id=operation_id)
             if res.get("status") == TransportStatus.BUSY.code:
                 # браузер занят кроном -> кладём в очередь ожидания, крон дожмёт (26+)
                 pos = store.enqueue(vid, url, name, cover, employer)
-                return _json(200, {"status": TransportStatus.QUEUED.code, "position": pos,
-                                   "letter": False})
-            return _json(200, res)
+                return _json(200, {"status": TransportStatus.QUEUED.code, "operation_id": operation_id,
+                                   "position": pos, "letter": False})
+            # operation_id возвращаем ВСЕГДА: по нему клиент повторяет запрос после таймаута
+            # и получает состояние операции (pending/running/результат), а не второй отклик.
+            return _json(200, {**res, "operation_id": res.get("operation_id", operation_id)})
         except Exception as e:
             log.exception("apply failed")
             return _json(500, {"status": TransportStatus.ERROR.code,
+                               "operation_id": operation_id,
                                "error": f"{type(e).__name__}: {e}"})
 
     def _search(self) -> Resp:
@@ -496,6 +556,11 @@ _GET_ROUTES = {
     _API_CHATS:     _Handler._chats_get,
     _API_ACCOUNTS:  _Handler._accounts_get,
     _API_HEALTH:    _Handler._health_get,
+    _API_HEALTH_HISTORY: _Handler._health_history_get,
+    _API_HISTORY:   _Handler._history_get,
+    _API_KANBAN:    _Handler._kanban_get,
+    _API_REVIEW:    _Handler._review_get,
+    _API_REPLIES:   _Handler._replies_get,
     _API_SEARCH:    _Handler._search,
     "/search":      _Handler._search_page,
     "/search.html": _Handler._search_page,

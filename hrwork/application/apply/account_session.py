@@ -33,6 +33,7 @@ class SessionState(Enum):
     OK = "ok"                   # вход подтверждён, личность совпала
     EXPIRED = "expired"         # сессии нет, а войти сами не можем (второй аккаунт — только SMS)
     FOREIGN = "foreign"         # в сессии не тот пользователь HH — прогон остановлен
+    UNKNOWN = "unknown"         # куки _hi нет — личность не подтверждена, действия запрещены
 
 
 def record_session(state: SessionState) -> None:
@@ -70,19 +71,28 @@ def _pins_of_other_accounts() -> dict[str, str]:
     return {code: str(pin) for code, pin in pins.items() if pin}
 
 
-def identity_problem() -> str | None:
-    """None — сессия принадлежит этому аккаунту (при первом входе пин записывается).
-    Строка — почему прогон обязан остановиться; её печатают как есть."""
+def _identity_verdict() -> tuple[str | None, SessionState]:
+    """Проверить личность ОДИН раз: (проблема или None, статус для `session_status.json`).
+
+    Отсутствие `_hi` — не «своя сессия»: id пользователя HH неизвестен, значит нельзя ни
+    закрепить пин, ни отправлять отклики/анкеты/сообщения. Полный прогон обязан встать так же,
+    как при чужом пользователе (R2-P0.3)."""
     current = identity_from_state()
     if current is None:
-        log.warning("Аккаунт {}: в состоянии сессии нет куки {} — личность не сверена",
-                    ACCOUNT.code, USER_ID_COOKIE)
-        return None
+        return (
+            f"Аккаунт {ACCOUNT.code}: в состоянии сессии нет куки {USER_ID_COOKIE} — личность HH "
+            f"не подтверждена, прогон остановлен, войди заново: hh.py autoclick --login при "
+            f"HR_ACCOUNT={ACCOUNT.code}",
+            SessionState.UNKNOWN,
+        )
     login_hint = f"войди заново: hh.py autoclick --login при HR_ACCOUNT={ACCOUNT.code}"
     for code, pin in _pins_of_other_accounts().items():
         if pin == current:
-            return (f"Аккаунт {ACCOUNT.code}: в сессии пользователь HH аккаунта {code} — "
-                    f"прогон остановлен, {login_hint}")
+            return (
+                f"Аккаунт {ACCOUNT.code}: в сессии пользователь HH аккаунта {code} — "
+                f"прогон остановлен, {login_hint}",
+                SessionState.FOREIGN,
+            )
     pinned = read_json_or(IDENTITY_FILE, {}).get("identity")
     if not pinned:
         atomic_write_json(IDENTITY_FILE, {
@@ -90,19 +100,32 @@ def identity_problem() -> str | None:
             "pinned_at": datetime.datetime.now().isoformat(timespec="seconds"),
         })
         log.info("Аккаунт {}: личность HH закреплена ({})", ACCOUNT.code, IDENTITY_FILE_NAME)
-        return None
+        return None, SessionState.OK
     if pinned != current:
-        return (f"Аккаунт {ACCOUNT.code}: в сессии другой пользователь HH, не закреплённый в "
-                f"{IDENTITY_FILE_NAME} — прогон остановлен, {login_hint}")
-    return None
+        return (
+            f"Аккаунт {ACCOUNT.code}: в сессии другой пользователь HH, не закреплённый в "
+            f"{IDENTITY_FILE_NAME} — прогон остановлен, {login_hint}",
+            SessionState.FOREIGN,
+        )
+    return None, SessionState.OK
+
+
+def identity_problem() -> str | None:
+    """None — личность подтверждена и принадлежит этому аккаунту (при первом входе пин
+    записывается). Строка — почему прогон обязан остановиться; её печатают как есть.
+    Отсутствие `_hi` тоже проблема: неизвестная личность не равна успешному входу."""
+    return _identity_verdict()[0]
 
 
 def verify_session() -> bool:
-    """Сверить личность и записать статус. False — прогон обязан остановиться (причина в логе)."""
-    problem = identity_problem()
+    """Сверить личность и записать статус. False — прогон обязан остановиться (причина в логе).
+
+    Без `_hi` статус `unknown`, а не `ok`: иначе баннер ленты и следующий прогон считали бы
+    непроверенную сессию подтверждённой (R2-P0.3)."""
+    problem, state = _identity_verdict()
     if problem is not None:
         log.error(problem)
-        record_session(SessionState.FOREIGN)
+        record_session(state)
         return False
     record_session(SessionState.OK)
     return True

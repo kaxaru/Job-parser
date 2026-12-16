@@ -92,30 +92,33 @@ def tmp_pending(tmp_path, monkeypatch):
 
 def test_pending_empty_by_default(tmp_pending):
     assert followup.load_pending() == []
-    assert followup.pop_pending_one() is None
+    assert followup.claim_pending_one() is None
 
 
 def test_pending_enqueue_fifo_and_idempotent(tmp_pending):
     assert followup.enqueue_pending("1", "u1", "n1", "c1") == 1
     assert followup.enqueue_pending("2", "u2", "n2", "") == 2
     assert followup.enqueue_pending("1", "u1", "n1", "c1") == 2      # дубль по id — не растёт
-    first = followup.pop_pending_one()
+    first = followup.claim_pending_one()
+    assert followup.load_pending()[0]["processing"] is True
+    followup.finish_pending("1")
     assert (first["id"], first["cover"]) == ("1", "c1")             # FIFO + поля сохранены
     assert [x["id"] for x in followup.load_pending()] == ["2"]
-    assert followup.pop_pending_one()["id"] == "2"
-    assert followup.pop_pending_one() is None
+    assert followup.claim_pending_one()["id"] == "2"
+    followup.finish_pending("2")
+    assert followup.claim_pending_one() is None
 
 
 def test_pending_keeps_the_employer_known_at_click_time(tmp_pending):
     # работодателя знает ЛЕНТА в момент клика; к дренажу вакансия может уйти из выдачи,
     # а в журнале без него карточка-призрак не ищется по компании (инцидент 01.08.2026)
     followup.enqueue_pending("1", "u1", "n1", "c1", employer="ООО Ромашка")
-    assert followup.pop_pending_one()["employer"] == "ООО Ромашка"
+    assert followup.claim_pending_one()["employer"] == "ООО Ромашка"
 
 
 def test_pending_employer_defaults_to_empty(tmp_pending):
     followup.enqueue_pending("1", "u1", "n1", "c1")
-    assert followup.pop_pending_one()["employer"] == ""
+    assert followup.claim_pending_one()["employer"] == ""
 
 
 # ── Возврат в очередь: снятая, но НЕ обработанная запись не имеет права пропасть ──
@@ -124,7 +127,7 @@ def test_pending_employer_defaults_to_empty(tmp_pending):
 
 def test_requeue_returns_the_record_whole(tmp_pending):
     followup.enqueue_pending("1", "u1", "n1", "c1")
-    rec = followup.pop_pending_one()
+    rec = followup.claim_pending_one()
     assert followup.requeue_pending(rec) == 1
     assert followup.load_pending() == [{"id": "1", "url": "u1", "name": "n1", "cover": "c1",
                                         "employer": ""}]
@@ -141,7 +144,7 @@ def test_requeue_puts_the_record_at_the_tail(tmp_pending):
     # в конец, а не в начало: сбойная запись не должна блокировать остальную очередь
     followup.enqueue_pending("1", "u1", "n1", "c1")
     followup.enqueue_pending("2", "u2", "n2", "c2")
-    rec = followup.pop_pending_one()
+    rec = followup.claim_pending_one()
     followup.requeue_pending(rec)
     assert [x["id"] for x in followup.load_pending()] == ["2", "1"]
 

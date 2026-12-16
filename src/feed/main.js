@@ -3,25 +3,39 @@
    событие -> store.update -> View.render. Глобалы VACANCIES/SAL_MAX/SAVED_MARKS
    приходят из feed-data.js (грузится <script> до бандла). */
 
+import { duplicateGroup } from './duplicates.js';
+import { initInsights } from './insights.js';
 import {
-  applyVacancy, exportMarks, importMarks, loadInitialMarks,
-  pullJson, pushServer, saveLocal,
+  applyMarksPatch, applyVacancy, exportMarks, importMarks, isEmptyMarksPatch, loadInitialMarks,
+  marksDiff, pullJson, pushServer, rememberPendingMarks, restorePendingMarks, saveLocal,
 } from './marks.js';
 import {
   APPLY_LABELS, abCompare, abText, appliedInRange, cardPaint, citiesForSource, collectNotice, convert,
   countActiveFilters, crmStats,
-  effectiveApplied, effectiveChat, effectiveStatus, esc, fmtK, isHideAppliedOn, isPersonalChat, journalById,
-  pickSummary, pulseLine, syntheticCard, waitingByAccount,
+  effectiveApplied, effectiveChat, effectiveHr, effectiveStatus, esc, filtersFromSnapshot, fmtK,
+  isHideAppliedOn, isPersonalChat, journalById,
+  pickSummary, pulseLine, snapshotFilters, syntheticCard, waitingByAccount,
 } from './model.js';
 import { createStore } from './store.js';
 import {
   applyCardStatus, bustCard, closeModal, refreshCardStatus, render, runThemeTransition,
-  setAccounts, setStale, setSync, setThemePaper, showModal,
+  setAccounts, setStale, setSync, setThemePaper, showModal, toggleMatchPanel,
 } from './view.js';
 
 const V_MAP = Object.fromEntries(VACANCIES.map(v => [v.id, v]));
 
 const CUR_DEFAULT = 'RUB';   /* дефолтный набор валют показа — одна валюта; см. блок «Валюты» ниже */
+
+/* Именованные интервалы (P2.6) — по назначению, а не литерал в месте вызова. Значения
+   действующие; менять их без замера нельзя. Подсказки интерфейса считаются от тех же
+   чисел: «обновляется каждые 5 минут» в доке и баннере — это OVERLAY_REFRESH_MS. */
+const FILTER_INPUT_DEBOUNCE_MS = 150;     /* поиск и город: ре-фильтр по всей выдаче */
+const OVERLAY_REFRESH_MS = 5 * 60 * 1000; /* живой оверлей CRM и баннер среза */
+const RESTORE_SYNC_DELAY_MS = 0;          /* браузер восстанавливает форму после скрипта */
+
+const PRESET_KEY = 'feed.presets.v1';     /* сохранённые наборы фильтров (IDEA.1) */
+const SEEN_KEY = 'feed.seen.v1';          /* ids прошлого визита (IDEA.2) */
+const PRESET_STATUS_MS = 4000;            /* сообщение «сохранено/удалено» на экране */
 
 /* Группы-СЕЛЕКТЫ (Формат, Портал): id элемента, ключ состояния, дефолт. ОДИН список на
    восстановление после reload (`syncRestoredSelects`), обработчик change и сброс фильтров:
@@ -31,6 +45,7 @@ const SELECT_GROUPS = [['sched-sel', 'schedule', 'all'], ['source-sel', 'source'
 
 const store = createStore({
   vacancies: VACANCIES,
+  groupDuplicates: false,
   marks: loadInitialMarks(),
   serverMode: false,
   langs: new Set(),
@@ -57,6 +72,7 @@ const store = createStore({
   chatFilter: '',            /* '' | 'wait' | 'manual' — состояние переписки */
   accountFilter: new Set(),  /* коды аккаунтов hh.ru — мультиселект профилей (RFC-004); пусто = все */
   search: [],
+  newOnly: false,            /* только впервые замеченные после прошлого визита (IDEA.2) */
 });
 
 /* Браузер восстанавливает значение <select> после reload БЕЗ change-события: в сторе
@@ -65,30 +81,92 @@ const store = createStore({
    бывает и ПОСЛЕ выполнения скрипта, поэтому синхронизируем ещё на pageshow/load и
    следующим тиком. */
 function syncRestoredSelects() {
+  let patch = null;
+  let source = null;
   for (const [id, key] of SELECT_GROUPS) {
     const sel = document.getElementById(id);
-    if (sel && sel.value !== store.get()[key]) store.update({ [key]: sel.value });
+    if (!sel || sel.value === store.get()[key]) continue;
+    if (key === 'source') source = sel.value;
+    else patch = { ...(patch || {}), [key]: sel.value };
   }
+  if (source !== null) patch = { ...(patch || {}), ...sourcePatch(source) };
+  if (!patch) return;
+  if (source !== null) {
+    syncCountryOptions(patch.source, patch.countries);
+    syncCityOptions(patch.source);
+  }
+  store.update(patch);
 }
-syncRestoredSelects();
-window.addEventListener('pageshow', syncRestoredSelects);
-window.addEventListener('load', syncRestoredSelects);
-setTimeout(syncRestoredSelects, 0);
 
 store.subscribe(render);   /* View перерисовывает список на изменение состояния */
 
-/* ── Сохранение отметок (debounced на сервер, мгновенно в localStorage) ── */
+/* Перевязываем только участников групп, не всю ленту. Отделённые ID остаются
+   полноценными карточками со своей ссылкой, описанием, отметками и журналом. */
+if (typeof DUPLICATE_GROUPS_PY !== 'undefined' && DUPLICATE_GROUPS_PY.length) {
+  const toggle = document.getElementById('duplicate-toggle');
+  function syncDuplicates() {
+    let grouped = false;
+    for (const { ids } of DUPLICATE_GROUPS_PY) {
+      for (const id of ids) {
+        const v = V_MAP[id];
+        if (!v) continue;
+        v._duplicate = duplicateGroup(id);
+        if (v._duplicate) grouped = true;
+        bustCard(id);
+      }
+    }
+    toggle.hidden = !grouped;
+  }
+  syncDuplicates();
+  store.update({ groupDuplicates: true }, false);
+  toggle.addEventListener('click', () => {
+    const groupDuplicates = !store.get().groupDuplicates;
+    toggle.setAttribute('aria-pressed', String(groupDuplicates));
+    store.update({ groupDuplicates });
+  });
+  document.addEventListener('duplicates-changed', () => {
+    syncDuplicates();
+    store.update({});
+  });
+}
+
+/* ── Сохранение отметок (debounced на сервер, мгновенно в localStorage) ──
+   На сервер уходит ПАТЧ относительно `_syncedMarks`, а не вся карта: иначе вкладка
+   со старой копией затирала бы отказ, поставленный в соседней вкладке (R2-P1.7). */
 let _saveTimer = null;
+let _syncedMarks = store.get().marks; // до первого GET — снимок до действий пользователя
+const restoredMarks = restorePendingMarks(_syncedMarks);
+if (restoredMarks !== _syncedMarks) store.update({ marks: restoredMarks }, false);
+let _sending = false;
+let _resend = false;
+
 function persist() {
   const { marks, serverMode } = store.get();
   saveLocal(marks);
+  rememberPendingMarks(marksDiff(marks, _syncedMarks));
   if (!serverMode) { setSync('local'); return; }
   setSync('busy');
   clearTimeout(_saveTimer);
-  _saveTimer = setTimeout(async () => {
-    try { await pushServer(store.get().marks); setSync('ok'); }
-    catch { setSync('err'); }
-  }, 400);
+  _saveTimer = setTimeout(pushMarks, 400);
+}
+
+async function pushMarks() {
+  if (_sending) { _resend = true; return; }
+  const patch = marksDiff(store.get().marks, _syncedMarks);
+  if (isEmptyMarksPatch(patch)) { setSync('ok'); return; }
+  _sending = true;
+  try {
+    await pushServer(patch);
+    _syncedMarks = applyMarksPatch(_syncedMarks, patch);
+    rememberPendingMarks(marksDiff(store.get().marks, _syncedMarks));
+    setSync('ok');
+  } catch {
+    setSync('err');
+  } finally {
+    _sending = false;
+  }
+  /* правка, пришедшая во время запроса, считается по новой базе */
+  if (_resend) { _resend = false; persist(); }
 }
 
 function setStatus(id, st, card) {
@@ -97,7 +175,7 @@ function setStatus(id, st, card) {
   /* Под «Скрыть откликнутые» ручная метка меняет СОСТАВ выдачи: карточка обязана исчезнуть
      (или вернуться), а счётчик — совпасть. Обычно полный ре-рендер 10k карточек не нужен и
      остаётся точечная покраска (P2.4). Условие — то же, что у filterVacancies. */
-  const rerender = isHideAppliedOn(store.get());
+  const rerender = isHideAppliedOn(store.get()) || (store.get().groupDuplicates && !!V_MAP[id]?._duplicate);
   store.update({ marks }, rerender);
   /* Кнопку и тон считает то же правило, что и рендер (model.js::cardPaint): CRM-статус важнее
      ручной отметки, поэтому «✓» по вакансии с отказом работодателя НЕ подсвечивает кнопку —
@@ -113,6 +191,14 @@ function setStatus(id, st, card) {
 
 /* ── Модалка: открытие по клику на карточку, закрытие ── */
 document.getElementById('cards').addEventListener('click', e => {
+  if (e.target.closest('[data-overview]')) return;
+  const match = e.target.closest('.match-badge-btn');
+  if (match) {
+    const card = match.closest('.card');
+    toggleMatchPanel(match, card, V_MAP[card.dataset.id]);
+    return;
+  }
+  if (e.target.closest('.match-explain')) return;
   const stBtn = e.target.closest('.status-btn');
   if (stBtn) {                                  /* тоггл статуса — модалку не открываем */
     const card = stBtn.closest('.card');
@@ -132,7 +218,7 @@ document.getElementById('cards').addEventListener('click', e => {
 document.getElementById('cards').addEventListener('keydown', e => {
   if (e.key !== 'Enter' && e.key !== ' ') return;
   const card = e.target.closest?.('.card');
-  if (!card || e.target.closest('.status-btn, .card-title')) return;
+  if (!card || e.target.closest('button, .card-title, .match-explain')) return;
   e.preventDefault();                              /* пробел не должен прокручивать список */
   const v = V_MAP[card.dataset.id];
   if (v) showModal(v);
@@ -140,12 +226,30 @@ document.getElementById('cards').addEventListener('keydown', e => {
 document.getElementById('modal-overlay').addEventListener('click', e => {
   if (e.target.id === 'modal-overlay') closeModal();
 });
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !document.getElementById('insights')?.open) closeModal();
+});
 
 /* ── Кнопка «Откликнуться в фоне» в модалке (serve-режим) -> POST /api/apply ──
    Подписи исхода — из моста Python (`model.js::APPLY_LABELS` ← `APPLY_LABELS_PY`), словаря
    здесь нет: локальная копия уже разъехалась с сервером (не было метки `taken`, которую отдаёт
-   server.py::_apply_post, и `captcha`) — аудит 2026-09-22, §3.2. */
+   server.py::_apply_post, и `captcha`) — аудит 2026-09-22, §3.2.
+
+   `operation_id` стабилен для вакансии до исхода: таймаут сервера возвращает `unknown`,
+   и повторный клик обязан спросить состояние ТОЙ ЖЕ операции, а не отправить второй отклик
+   (P1.8). Сбрасываем id только там, где клик заведомо не мог уйти (`skip`/`error`/`taken`)
+   либо HH показал капчу; `unconfirmed`/`unknown`/`running`/`pending` сохраняют ключ. */
+const APPLY_OPERATION_IDS = new Map();
+function applyOperationId(id) {
+  let op = APPLY_OPERATION_IDS.get(id);
+  if (!op) {
+    op = (globalThis.crypto?.randomUUID?.() ||
+      `op-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
+    APPLY_OPERATION_IDS.set(id, op);
+  }
+  return op;
+}
+
 document.getElementById('modal-box').addEventListener('click', async e => {
   const btn = e.target.closest('#m-apply');
   if (!btn) return;
@@ -153,25 +257,40 @@ document.getElementById('modal-box').addEventListener('click', async e => {
   const cover = (document.getElementById('cover-text')?.value || '').trim();
   const statusEl = document.getElementById('m-apply-status');
   btn.disabled = true;
-  if (statusEl) statusEl.textContent = '⏳ Откликаюсь… (браузер + HH, до минуты)';
+  if (statusEl) statusEl.textContent = '⏳ Откликаюсь… (браузер + HH; долгий ответ придёт как «исход неизвестен»)';
   try {
     /* employer шлём рядом с name: журнал фиксирует работодателя в момент клика — без него
        карточка-призрак не ищется по компании (инцидент 01.08.2026, docs/errors.md). */
     const res = await applyVacancy(id, btn.dataset.url, cover,
-                                   V_MAP[id]?.name || '', V_MAP[id]?.employer || '');
+                                   V_MAP[id]?.name || '', V_MAP[id]?.employer || '',
+                                   applyOperationId(id));
+    /* Сервер мог вернуть id уже существующей операции (дедуп по вакансии) — повторяем его. */
+    if (res.operation_id) APPLY_OPERATION_IDS.set(id, res.operation_id);
     if (statusEl) {
       statusEl.textContent = (APPLY_LABELS[res.status] || res.status) + (res.letter ? ' + письмо' : '');
     }
     if (res.status === 'applied' || res.status === 'already') {
+      APPLY_OPERATION_IDS.delete(id);
       setStatus(id, 'applied');                 /* отметить в ленте */
     } else if (res.status === 'form') {
+      APPLY_OPERATION_IDS.delete(id);
       const v = V_MAP[id];
       if (v) { v.needs_form = true; refreshCardStatus(v); refreshFormsChip(); }  /* живой бейдж «форма» */
       /* кнопку НЕ включаем: форма уже в очереди, повторный автоклик не нужен */
     } else if (res.status === 'queued') {
+      APPLY_OPERATION_IDS.delete(id);
       if (statusEl) statusEl.textContent = `➕ в очереди крона (${res.position || '?'} в ожидании) — дожмёт после батча`;
       /* кнопку НЕ включаем: вакансия уже поставлена в очередь */
+    } else if (res.status === 'unknown' || res.status === 'pending' || res.status === 'running') {
+      /* Неизвестный исход НЕ разрешает новую отправку: ключ операции сохранён, повтор
+         вернёт её состояние. Кнопка включена только чтобы это состояние запросить. */
+      if (statusEl) statusEl.textContent += ' — нажмите ещё раз, чтобы узнать состояние';
+      btn.disabled = false;
     } else {
+      if (res.status === 'skip' || res.status === 'error' || res.status === 'taken' ||
+          res.status === 'captcha' || res.status === 'no-session') {
+        APPLY_OPERATION_IDS.delete(id);
+      }
       btn.disabled = false;
     }
   } catch {
@@ -225,59 +344,69 @@ const chipLabelEl = cb => (cb.nextElementSibling?.classList.contains('lang-label
   : cb.closest('label'));
 const countryLabels = new Map(
   countryBoxes.map(cb => [cb.value, chipLabelEl(cb)]).filter(([, label]) => label));
-let lastCountrySource = store.get().source;
-let syncingCountries = false;
 
-function syncCountryOptions() {
-  if (!countryGroup || syncingCountries) return;
-  syncingCountries = true;
-  try {
-    const source = store.get().source;
-    const available = new Set();
-    let unknown = false;
-    for (const v of VACANCIES) {
-      if (source !== 'all' && v.source !== source) continue;
-      const cs = v.countries || [];
-      if (!cs.length) { unknown = true; continue; }
-      for (const c of cs) if (countryLabels.has(c)) available.add(c);
-    }
-    /* Пустой available = у портала стран нет вовсе (hh, habr): группа не имеет смысла,
-       даже пункт «Не указано» здесь отфильтровал бы весь портал. */
-    const visible = available.size > 0;
-    countryGroup.hidden = !visible;
-    /* Прячем ОБА узла: чекбокс больше не лежит внутри label, и один hidden на ярлыке
-       оставлял его в tab-порядке — фокус уходил в невидимую и недоступную страну. */
-    for (const cb of countryBoxes) {
-      const allowed = visible && (cb.value === '' ? unknown : available.has(cb.value));
-      cb.hidden = !allowed;
-      const label = countryLabels.get(cb.value);
-      if (label) label.hidden = !allowed;
-    }
-    const selected = store.get().countries;
-    const next = new Set();
-    for (const c of selected) {
-      if (c === '' ? (visible && unknown) : (visible && available.has(c))) next.add(c);
-    }
-    /* Браузер восстанавливает `checked` флажков после reload БЕЗ change-события: стор пуст,
-       а пилюли зажжены — подпись «все» рядом с выбранными странами (P3.1). Источник правды —
-       стор: приводим ВСЕ флажки к `next`, а не только снимаем исчезнувшие у нового портала.
-       `resetFilters` по-прежнему чистит стор и разметку вместе — сверка его не отменяет. */
-    for (const cb of countryBoxes) cb.checked = next.has(cb.value);
-    const changed = next.size !== selected.size
-      || [...next].some(c => !selected.has(c));
-    if (changed) store.update({ countries: next });
-  } finally {
-    syncingCountries = false;
+/* Фасет страны для портала: какие страны он реально отдал и есть ли у него карточки без
+   страны. Отдельная чистая функция — её зовут и смена портала, и восстановление формы,
+   и применение сохранённой подборки. */
+function countryFacet(source) {
+  const available = new Set();
+  let unknown = false;
+  for (const v of VACANCIES) {
+    if (source !== 'all' && v.source !== source) continue;
+    const cs = v.countries || [];
+    if (!cs.length) { unknown = true; continue; }
+    for (const c of cs) if (countryLabels.has(c)) available.add(c);
   }
+  /* Пустой available = у портала стран нет вовсе (hh, habr): группа не имеет смысла,
+     даже пункт «Не указано» здесь отфильтровал бы весь портал. */
+  return { available, unknown, visible: available.size > 0 };
 }
 
-store.subscribe(s => {
-  if (s.source !== lastCountrySource) {
-    lastCountrySource = s.source;
-    syncCountryOptions();
+/* Выбранные страны, суженные фасетом нового портала. */
+function countriesForFacet(selected, facet) {
+  if (!facet.visible) return new Set();
+  const next = new Set();
+  for (const c of selected) {
+    if (c === '' ? facet.unknown : facet.available.has(c)) next.add(c);
   }
-});
-syncCountryOptions();
+  return next;
+}
+
+/* Один патч на смену портала: источник, недоступная страна и точный город меняются
+   вместе. Иначе три подписчика делали три store.update -> три полных ре-рендера
+   (R2-P2.2). */
+function sourcePatch(source) {
+  return facetPatch({ source });
+}
+
+/* Смена портала одной записью: сначала DOM-фасеты, затем ОДИН store.update. */
+function applySource(source) {
+  if (source === store.get().source) return;
+  const patch = sourcePatch(source);
+  syncCountryOptions(patch.source, patch.countries);
+  syncCityOptions(patch.source);
+  if (cityInput && cityInput.value !== patch.city) cityInput.value = patch.city;
+  store.update(patch);
+}
+
+/* Перерисовать видимость/checked стран. Стор не трогает: вызывающий уже посчитал
+   итоговый набор и обновит его вместе с остальными полями (R2-P2.2). */
+function syncCountryOptions(source = store.get().source, selected = store.get().countries) {
+  if (!countryGroup) return;
+  const facet = countryFacet(source);
+  countryGroup.hidden = !facet.visible;
+  /* Прячем ОБА узла: чекбокс больше не лежит внутри label, и один hidden на ярлыке
+     оставлял его в tab-порядке — фокус уходил в невидимую и недоступную страну. */
+  for (const cb of countryBoxes) {
+    const allowed = facet.visible && (cb.value === '' ? facet.unknown : facet.available.has(cb.value));
+    cb.hidden = !allowed;
+    const label = countryLabels.get(cb.value);
+    if (label) label.hidden = !allowed;
+    /* Браузер восстанавливает `checked` после reload БЕЗ change-события. Источник правды —
+       стор: приводим ВСЕ флажки к итоговому набору, а не только снимаем исчезнувшие. */
+    cb.checked = selected.has(cb.value);
+  }
+}
 
 /* Подписи свёрнутых выпадашек «Язык»/«Роль»/«Страна» (24.09.2026: пилюли ушли в выпадающие
    списки). Порядок — разметки; источник выбора — стор, поэтому подпись верна и после сброса. */
@@ -299,8 +428,7 @@ for (const [id, selector, key] of PICK_SUMMARIES) {
   store.subscribe(() => {
     /* pickSummary фильтрует order по выбранным значениям; переводим выбор в подписи,
        чтобы пустая страна не давала пустую строку/лишнюю запятую. Состояние берём из
-       store.get(), а не из аргумента подписки: syncCountryOptions может вызвать ВЛОЖЕННЫЙ
-       update (снял страну чужого портала), и внешний вызов принёс бы уже устаревший набор. */
+       store.get(): единственный источник правды, даже если подписчиков несколько. */
     const selected = new Set([...store.get()[key]].map(v => labels.get(v) ?? v));
     const text = pickSummary(selected, order);
     if (text !== last) { last = text; el.textContent = text; el.classList.toggle('active', text !== 'все'); }
@@ -432,7 +560,10 @@ curSummary(pickedCurs());   /* подпись при загрузке: набо�
    выдаче). Селект отдельного класса-подсветки не требует — видно выбранную опцию. */
 for (const [id, key] of SELECT_GROUPS) {
   const sel = document.getElementById(id);
-  if (sel) sel.addEventListener('change', () => store.update({ [key]: sel.value }));
+  if (sel) sel.addEventListener('change', () => {
+    if (key === 'source') applySource(sel.value);
+    else store.update({ [key]: sel.value });
+  });
 }
 
 /* Пилюли-переключатели: группы `[data-sort]`/`[data-status]` отличались только атрибутом и
@@ -459,8 +590,9 @@ const cityList = document.getElementById('city-list');
 let citySet = new Set();
 let lastCitySource = null;
 
-function syncCityOptions() {
-  const source = store.get().source;
+/* Пересобрать datalist под портал. Стор не трогает: точный город, которого у нового
+   портала нет, снимает `sourcePatch` вместе с источником и страной (R2-P2.2). */
+function syncCityOptions(source = store.get().source) {
   if (source === lastCitySource) return;
   lastCitySource = source;
   const cities = citiesForSource(VACANCIES, source);
@@ -472,17 +604,7 @@ function syncCityOptions() {
       return option;
     }));
   }
-  const { city, cityExact } = store.get();
-  if (cityExact && city && !citySet.has(city)) {
-    if (cityInput) cityInput.value = '';
-    store.update({ city: '', cityExact: false });
-  }
 }
-
-store.subscribe(s => {
-  if (s.source !== lastCitySource) syncCityOptions();
-});
-syncCityOptions();
 
 /* Браузер восстанавливает не только `<select>`, но и `checked` флажков стран и текст города —
    тоже без change/input. Стор — источник правды: без сверки на экране стояли зажжённые
@@ -499,10 +621,12 @@ function syncRestoredFilters() {
   }
   if (cityInput && cityInput.value !== city) cityInput.value = city;
 }
+syncCountryOptions();
+syncCityOptions();
 syncRestoredFilters();
 window.addEventListener('pageshow', syncRestoredFilters);
 window.addEventListener('load', syncRestoredFilters);
-setTimeout(syncRestoredFilters, 0);
+setTimeout(syncRestoredFilters, RESTORE_SYNC_DELAY_MS);
 
 /* Город: выбор из datalist даёт ТОЧНОЕ имя (cityExact), свободный ввод — поиск по подстроке
    («сан» -> Санкт-Петербург). Дебаунс как у поиска: ре-фильтр идёт по всей выдаче. */
@@ -515,7 +639,7 @@ setTimeout(syncRestoredFilters, 0);
     t = setTimeout(() => {
       const city = inp.value.trim();
       store.update({ city, cityExact: citySet.has(city) });
-    }, 150);
+    }, FILTER_INPUT_DEBOUNCE_MS);
   });
 })();
 
@@ -544,7 +668,7 @@ function resetFilters() {
     minSal: 0, maxSal: SAL_MAX, salMax: SAL_MAX, city: '', cityExact: false,
     dateFrom: '', dateTo: '', matchSort: false, resumeOnly: false, search: [],
     showNonIt: false, hideApplied: false, chatFilter: '', accountFilter: new Set(),
-    countries: new Set(),
+    countries: new Set(), newOnly: false,
     displayCurs: [CUR_DEFAULT],          /* валюты показа — галочки ставит resetCurs ниже */
   };
   store.get().langs.clear();
@@ -569,12 +693,256 @@ function resetFilters() {
   if (ci) ci.value = '';
   resumeBtn.classList.remove('active');
   if (matchBtn) matchBtn.classList.remove('active');
+  document.getElementById('new-toggle')?.classList.remove('active');
+  /* Фасеты портала возвращаем вместе со стором: подписки на смену source больше нет
+     (R2-P2.2), и без этого группа стран оставалась скрытой после сброса с hh. */
+  syncCountryOptions(state.source, state.countries);
+  syncCityOptions(state.source);
   /* `#search-input` живёт в разметке липкой полосы (templates/feed.html.j2), поэтому guard
      на его отсутствие больше не нужен. */
   document.getElementById('search-input').value = '';
   store.update(state);
 }
 window.resetFilters = resetFilters;   /* вызывается из onclick в feed.html.j2 */
+
+/* ── IDEA.2 «Новые с прошлого визита» ────────────────────────────────────────────────
+   Полный список длинных id уже превышает квоту localStorage. IndexedDB хранит точные
+   ключи без хеш-коллизий. Чтение и замена — одна транзакция даже при двух вкладках. */
+const newGroup = document.getElementById('new-group');
+const newToggle = document.getElementById('new-toggle');
+const ghostIds = new Set();
+let seenDirty = false;
+function showNew(previous) {
+  if (!previous) return;   /* первый визит задаёт базу */
+  let count = 0;
+  for (const v of VACANCIES) {
+    if (v._synthetic || previous.has(v.id)) continue;
+    v._new = true;
+    bustCard(v.id);
+    count++;
+  }
+  if (!count) return;
+  if (newGroup) newGroup.hidden = false;
+  const label = document.getElementById('new-count');
+  if (label) label.textContent = String(count);
+  store.update({});
+}
+function historyError() {
+  const note = document.getElementById('seen-error');
+  if (note) note.hidden = false;
+}
+function saveSeen(initial = false) {
+  seenDirty = false;
+  try {
+    if (!globalThis.indexedDB) {
+      /* Ограниченные браузеры: компактные ленты всё ещё работают без IndexedDB. */
+      const old = initial && JSON.parse(localStorage.getItem(SEEN_KEY) || 'null');
+      localStorage.setItem(SEEN_KEY, JSON.stringify(VACANCIES.map(v => v.id)));
+      if (Array.isArray(old)) showNew(new Set(old));
+      return;
+    }
+    const request = indexedDB.open(SEEN_KEY, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('visits');
+    request.onerror = historyError;
+    request.onsuccess = () => {
+      const db = request.result;
+      const tx = db.transaction('visits', 'readwrite');
+      db.close();
+      tx.onabort = historyError;
+      const visits = tx.objectStore('visits');
+      if (initial) {
+        const ids = visits.get('ids');
+        const ghosts = visits.get('ghosts');
+        tx.oncomplete = () => {
+          if (!ids.result) return;
+          for (const id of ghosts.result || []) ids.result.add(id);
+          showNew(ids.result);
+        };
+        const current = new Set();
+        for (const v of VACANCIES) if (!v._synthetic) current.add(v.id);
+        visits.put(current, 'ids');
+      }
+      visits.put(ghostIds, 'ghosts');
+    };
+  } catch { historyError(); }
+}
+saveSeen(true);
+if (newGroup && newToggle) {
+  newToggle.addEventListener('click', () => {
+    const newOnly = !store.get().newOnly;
+    newToggle.classList.toggle('active', newOnly);
+    store.update({ newOnly });
+  });
+  store.subscribe(s => {
+    newToggle.classList.toggle('active', s.newOnly);
+    if (s.newOnly) newGroup.hidden = false;
+  });
+}
+
+/* ── IDEA.1 «Сохранённые наборы фильтров» ────────────────────────────────────────────
+   Подборка — JSON-снимок всех фильтров (model.js::snapshotFilters) и имя. Хранение
+   локальное: работает и из `file://`, и без сервера; сохранение по тому же имени
+   обновляет ровно одну подборку, удаление трогает только выбранную. */
+function readPresets() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PRESET_KEY) || '[]');
+    return Array.isArray(raw)
+      ? raw.filter(p => p && typeof p.name === 'string' && p.filters && typeof p.filters === 'object')
+      : [];
+  } catch { return []; }
+}
+let presets = readPresets();
+function savePresets(next) {
+  try { localStorage.setItem(PRESET_KEY, JSON.stringify(next)); }
+  catch {
+    presetMessage('Не удалось сохранить изменения в браузере');
+    return false;
+  }
+  presets = next;
+  return true;
+}
+const presetSel = document.getElementById('preset-sel');
+const presetName = document.getElementById('preset-name');
+const presetSave = document.getElementById('preset-save');
+const presetDelete = document.getElementById('preset-delete');
+const presetStatus = document.getElementById('preset-status');
+let _presetMsgTimer = null;
+function presetMessage(text) {
+  if (!presetStatus) return;
+  presetStatus.textContent = text;
+  clearTimeout(_presetMsgTimer);
+  _presetMsgTimer = setTimeout(() => { presetStatus.textContent = ''; }, PRESET_STATUS_MS);
+  _presetMsgTimer?.unref?.();   /* node:test не должен ждать декоративный таймер */
+}
+function renderPresetOptions(selected = '') {
+  if (!presetSel) return;
+  const placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = '— выберите —';
+  presetSel.replaceChildren(placeholder, ...presets.map(p => {
+    const option = document.createElement('option');
+    option.value = p.name;
+    option.textContent = p.name;
+    return option;
+  }));
+  presetSel.value = presets.some(p => p.name === selected) ? selected : '';
+}
+
+/* Записать снимок фильтров в элементы управления. Нужен и подборкам, и восстановлению:
+   стор — источник правды, но разметка (селекты, чекбоксы, ползунки) без этого осталась бы
+   на прежних значениях. */
+function writeFilterDom(patch) {
+  for (const [id, key] of SELECT_GROUPS) {
+    const sel = document.getElementById(id);
+    if (sel && patch[key] !== undefined) sel.value = patch[key];
+  }
+  const checkboxGroups = [
+    ['.lang-cb:not(.exp-cb):not(.emp-cb)', 'langs'],
+    ['.exp-cb', 'exps'],
+    ['.emp-cb', 'emps'],
+    ['.role-cb', 'roles'],
+    ['.country-cb', 'countries'],
+  ];
+  for (const [selector, key] of checkboxGroups) {
+    const set = patch[key] || new Set();
+    document.querySelectorAll(selector).forEach(cb => { cb.checked = set.has(cb.value); });
+  }
+  const curs = patch.displayCurs?.length ? patch.displayCurs : [CUR_DEFAULT];
+  curBoxes.forEach(cb => { cb.checked = curs.includes(cb.value); });
+  curSummary(curs);
+  const salMax = Number.isFinite(patch.salMax) ? patch.salMax : store.get().salMax;
+  const minSal = Number.isFinite(patch.minSal) ? patch.minSal : store.get().minSal;
+  const maxSal = Number.isFinite(patch.maxSal) ? patch.maxSal : store.get().maxSal;
+  salMinEl.max = salMax; salMaxEl.max = salMax;
+  salMinEl.value = minSal; salMaxEl.value = maxSal;
+  salMinVal.textContent = fmtK(minSal);
+  salMaxVal.textContent = fmtK(maxSal);
+  const searchInput = document.getElementById('search-input');
+  if (searchInput) searchInput.value = (patch.search || []).join(' ');
+  if (cityInput) cityInput.value = patch.city ?? '';
+  for (const [id, value] of [['date-from', patch.dateFrom], ['date-to', patch.dateTo]]) {
+    const el = document.getElementById(id);
+    if (el && value !== undefined) el.value = value;
+  }
+  resetPills('data-sort', patch.sort ?? store.get().sort);
+  resetPills('data-status', patch.status ?? store.get().status);
+  nonitBtn?.classList.toggle('active', !!patch.showNonIt);
+  hideAppliedBtn?.classList.toggle('active', !!patch.hideApplied && patch.status !== 'mine');
+  resumeBtn.classList.toggle('active', !!patch.resumeOnly);
+  matchBtn?.classList.toggle('active', !!patch.matchSort);
+  newToggle?.classList.toggle('active', !!patch.newOnly);
+}
+
+/* Итоговый набор стран/города под портал — общий для смены портала и подборки. */
+function facetPatch(raw = {}) {
+  const source = raw.source ?? store.get().source;
+  const facet = countryFacet(source);
+  const countries = countriesForFacet(raw.countries ?? store.get().countries, facet);
+  const cities = new Set(citiesForSource(VACANCIES, source));
+  let { city, cityExact } = { city: raw.city ?? store.get().city,
+                              cityExact: raw.cityExact ?? store.get().cityExact };
+  if (cityExact && city && !cities.has(city)) { city = ''; cityExact = false; }
+  return { ...raw, source, countries, city, cityExact };
+}
+
+function applyPreset(name) {
+  const entry = presets.find(p => p.name === name);
+  if (!entry) return;
+  /* Снимок мог быть сохранён старой версией: недостающие поля берём из текущих, чтобы
+     подборка не обнулила фильтр, о котором тогда ещё не знала. */
+  const parsed = filtersFromSnapshot({ ...snapshotFilters(store.get()), ...entry.filters });
+  if (!parsed) { presetMessage('Подборка повреждена — пересохраните её'); return; }
+  const patch = facetPatch(parsed);
+  /* Профиль в подборке мог отличаться: статус, чат и дата отклика пересчитываются ДО
+     store.update, иначе карточки покажут данные прежнего аккаунта (RFC-004 / R2-P2.3). */
+  recomputeForAccounts(patch.accountFilter || new Set());
+  refreshChatFilter();
+  writeFilterDom(patch);
+  syncCountryOptions(patch.source, patch.countries);
+  syncCityOptions(patch.source);
+  store.update(patch);
+  if (presetName) presetName.value = name;
+  presetMessage(`Применена подборка «${name}»`);
+}
+
+function savePreset() {
+  const name = (presetName?.value || '').trim();
+  if (!name) {
+    presetName?.focus();
+    presetMessage('Введите название подборки');
+    return;
+  }
+  const entry = { name, filters: snapshotFilters(store.get()) };
+  const next = readPresets();
+  const idx = next.findIndex(p => p.name === name);
+  if (idx >= 0) next[idx] = entry; else next.push(entry);
+  if (!savePresets(next)) return;
+  renderPresetOptions(name);
+  presetMessage(idx >= 0 ? `«${name}» обновлена` : `«${name}» сохранена`);
+}
+
+function deletePreset() {
+  const name = presetSel?.value || (presetName?.value || '').trim();
+  const next = readPresets();
+  const idx = next.findIndex(p => p.name === name);
+  if (idx < 0) { presetMessage('Выберите подборку для удаления'); return; }
+  next.splice(idx, 1);
+  if (!savePresets(next)) return;
+  renderPresetOptions('');
+  if (presetName) presetName.value = '';
+  presetMessage(`«${name}» удалена; остальные подборки сохранены`);
+}
+
+if (presetSave) presetSave.addEventListener('click', savePreset);
+if (presetDelete) presetDelete.addEventListener('click', deletePreset);
+if (presetSel) presetSel.addEventListener('change', () => {
+  const name = presetSel.value;
+  if (name) applyPreset(name);
+});
+presetName?.addEventListener('keydown', e => {
+  if (e.key === 'Enter') { e.preventDefault(); savePreset(); }
+});
+renderPresetOptions();
 
 /* ── Поиск по названию/компании — живёт в ЛИПКОЙ полосе, а не в панели фильтров:
       панель сворачивается, а поиск нужен всегда. Сам `#search-input` — в разметке полосы
@@ -589,7 +957,7 @@ window.resetFilters = resetFilters;   /* вызывается из onclick в fe
     t = setTimeout(() => {
       const search = inp.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
       store.update({ search });
-    }, 150);
+    }, FILTER_INPUT_DEBOUNCE_MS);
   });
 })();
 
@@ -673,12 +1041,15 @@ if (impInput) impInput.addEventListener('change', async e => {
 async function initSync() {
   const disk = await pullJson('api/marks');
   if (disk === null) { setSync('local'); return; }
-  /* слияние: локальные-только отметки не теряем, диск — приоритет */
-  const merged = { ...store.get().marks, ...disk };
-  const needPush = JSON.stringify(merged) !== JSON.stringify(disk);
+  /* Встроенный снимок не является правкой: не воскрешать удалённые отметки.
+     Сохраняем действия до завершения GET и неотправленные изменения после F5. */
+  const merged = applyMarksPatch(restorePendingMarks(disk), marksDiff(store.get().marks, _syncedMarks));
+  _syncedMarks = disk;
   store.update({ marks: merged, serverMode: true });
   saveLocal(merged);
-  if (needPush) persist(); else setSync('ok');
+  const pending = marksDiff(merged, disk);
+  rememberPendingMarks(pending);
+  if (isEmptyMarksPatch(pending)) setSync('ok'); else persist();
 }
 
 /* Локальная дата 'YYYY-MM-DD' (по часовому поясу пользователя, не UTC — иначе у полуночи
@@ -695,7 +1066,12 @@ function applyJournal(applied) {
   const filter = store.get().accountFilter;
   for (const [id, a] of Object.entries(journalById(applied))) {
     let v = V_MAP[id];
-    if (!v) { v = syntheticCard(id, a); VACANCIES.push(v); V_MAP[id] = v; }
+    if (!v) {
+      v = syntheticCard(id, a); VACANCIES.push(v); V_MAP[id] = v;
+      /* Призрак пришёл из журнала, а не из новой публикации: запоминаем, чтобы при
+         следующем визите он не всплыл как «новый». */
+      ghostIds.add(id); seenDirty = true;
+    }
     /* Отклик ПО АККАУНТАМ (RFC-004): показываемая запись (дата, via) — профиля из фильтра;
        полный набор accounts остаётся для метки-конфликта. Пересчёт при смене фильтра — ниже. */
     v.appliedByAcct = a.byAcct;
@@ -731,6 +1107,12 @@ function recomputeForAccounts(filter = store.get().accountFilter) {
     if (v.chatByAcct) {
       v.chat = effectiveChat(v.chatByAcct, filter);
       bustCard(v.id); any = true;
+    }
+    /* Время ЖИВОГО ответа HR — тоже свой у каждого профиля. Испечённый `hr_ts` собран из
+       чатов основного; под фильтром acc2 он показывал бы дату чужого ответа. */
+    if (v.hrByAcct) {
+      const ts = effectiveHr(v.hrByAcct, filter);
+      if (v.hr_ts !== ts) { v.hr_ts = ts; bustCard(v.id); any = true; }
     }
     /* Отклик: дата и via на бейдже 📮, счётчик «Показать (N)» и фильтр по периоду — по
        выбранному профилю, а не по самому раннему среди всех. */
@@ -1043,16 +1425,34 @@ async function initOverlay() {
   if (rec.changed || rec.any) changed = true;
   if (refreshChatFilter()) changed = true;
   if (_accData) renderAccountsPanel();   /* после чатов: «ждут ответа» считается по v.chatByAcct */
+  if (seenDirty) saveSeen();
   if (changed) store.update({});   /* ре-рендер с обновлёнными CRM-бейджами */
 }
 
+/* file:// не тянет /api/*: статусы и чаты здесь — снимок сборки, без живого синка и без
+   переключения профиля. Молчать об этом нельзя — иначе снимок основного выглядит как
+   «данные второго» (R2-P2.3). На сервере баннера нет: там данные живые. */
+(function initOfflineCrmNote() {
+  if (globalThis.location?.protocol !== 'file:') return;
+  const el = document.getElementById('offline-note');
+  if (!el) return;
+  el.textContent = '📦 Офлайн-снимок: статусы и чаты на момент сборки ленты. '
+    + 'Обзор поиска, живое обновление и переключение профиля доступны через python hh.py serve.';
+  el.hidden = false;
+})();
+
 /* первый рендер + синхронизация */
+recomputeForAccounts();   /* статические статусы/чаты — по профилю (до оверлея и в file://) */
 store.update({});   /* notify -> render */
 initSync();
 initOverlay();
+initInsights(V_MAP, () => {
+  initSync();
+  initOverlay();
+});
 setStale(collectNotice());
 /* Вкладка живёт открытой весь день, а one-shot оверлей устаревал до F5 (fix.md №11):
    ре-полл раз в 5 мин — все ветки initOverlay идемпотентны (инжекты обновляют счётчики).
    Баннер (возраст среза + потери сбора) пересчитывается тем же тиком: вкладку не
    перезагружают сутками, и порог должен переступаться сам, без F5. */
-setInterval(() => { initOverlay(); setStale(collectNotice()); }, 5 * 60 * 1000);
+setInterval(() => { initOverlay(); setStale(collectNotice()); }, OVERLAY_REFRESH_MS);
